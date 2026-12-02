@@ -36,6 +36,9 @@ __pycache__/
 *.os-*
 *.so
 *.a
+# CH347T sensord 二进制由 ch347t.cc 本地编译生成，不入库；ubunch347t 为历史回退产物
+/openpilot/system/sensord/ch347t
+/openpilot/system/sensord/ubunch347t
 # libyuv 预编译静态库需要随仓库分发：部分构建机没有 cmake，无法本地生成
 !third_party/libyuv/*/lib/libyuv.a
 *.clb

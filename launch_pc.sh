@@ -71,6 +71,20 @@ else
   echo "[launch] WARN: wide camera not found by name '$WIDE_CAM_NAME'" >&2
 fi
 
+# CH347 sensord 可执行文件选择：
+#   1) 优先用 ch347t.cc 新编译的 ./ch347t（scons 产物）
+#   2) 没有新产物时，回退到已生成的 ./ubunch347t
+# 两者都不存在时保留 ./ch347t，由 manager 报错提示先编译。
+SENSORD_DIR="$PILOT_ROOT/openpilot/system/sensord"
+if [ -x "$SENSORD_DIR/ch347t" ]; then
+  export SENSORD_CH347_BIN="./ch347t"
+elif [ -x "$SENSORD_DIR/ubunch347t" ]; then
+  export SENSORD_CH347_BIN="./ubunch347t"
+else
+  export SENSORD_CH347_BIN="./ch347t"
+fi
+echo "[launch] sensord_ch347 binary: $SENSORD_CH347_BIN"
+
 # 盲区电子后视镜：需先编译 camera/cam_blindspot（scons camera/cam_blindspot），
 # 摄像头路径见 camera/camera.json；进程由 manager 默认拉起，无需额外环境变量。
 # 传绝对路径（by-id）让 camerad 直接打开，USE_CAMPATH=0 表示不按 by-path 名称拼接。

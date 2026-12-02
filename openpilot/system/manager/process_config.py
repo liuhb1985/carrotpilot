@@ -143,7 +143,9 @@ procs = [
   PythonProcess("dmonitoringmodeld", "openpilot.selfdrive.modeld.dmonitoringmodeld", enable_dm_model, enabled=(WEBCAM or not PC)),
   PythonProcess("sensord", "openpilot.system.sensord.sensord", only_onroad, enabled=not PC),
   # PC 上用 CH347 USB-I2C 转接板直读 LSM6DS3（加速度计 + 陀螺仪 + 温度）
-  NativeProcess("sensord_ch347", "openpilot/system/sensord", ["./ch347t"], always_run, enabled=PC),
+  # 由 launch_pc.sh 选择：优先 ch347t.cc 新编译的 ./ch347t，回退 ./ubunch347t
+  NativeProcess("sensord_ch347", "openpilot/system/sensord",
+                [os.getenv("SENSORD_CH347_BIN", "./ch347t")], always_run, enabled=PC),
   PythonProcess("ui", "openpilot.selfdrive.ui.ui", always_run, restart_if_crash=True),
   PythonProcess("soundd", "openpilot.selfdrive.ui.soundd", driverview),
   PythonProcess("locationd", "openpilot.selfdrive.locationd.locationd", only_onroad),
