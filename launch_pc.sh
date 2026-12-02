@@ -41,16 +41,40 @@ if command -v clinfo >/dev/null 2>&1; then
   fi
 fi
 
-# 备选：按 USB 插口路径指定相机（设备号不随插拔变化）。
-# USE_CAMPATH 模式按 /dev/v4l/by-path/<值> 打开；也可用 ROAD_CAM_PATH/WIDE_ROAD_CAM_PATH
-# 传绝对设备路径（优先级更高），与 camerad.cc 的解析逻辑一致。
+# 摄像头按 USB 设备名字自动识别（参考 cpv9-pc-dst）：
+#   长焦/road = /dev/v4l/by-id 名字含 RYS_RGB
+#   广角/wide = /dev/v4l/by-id 名字含 LRCP_500W
+# 名字片段可用 ROAD_CAM_NAME / WIDE_CAM_NAME 覆盖；也可直接用 ROAD_CAM / WIDE_CAM
+# 显式指定设备路径。不再按 PCI 总线号写死，插拔 USB 口后无需改脚本。
+find_cam_by_name() {
+  local name="$1"
+  local path
+  path=$(ls /dev/v4l/by-id/*"${name}"*video-index0 2>/dev/null | head -n 1)
+  if [ -n "$path" ] && [ -L "$path" ]; then
+    echo "$path"
+  fi
+}
+
+ROAD_CAM_NAME="${ROAD_CAM_NAME:-RYS_RGB}"
+WIDE_CAM_NAME="${WIDE_CAM_NAME:-LRCP_500W}"
+ROAD_PATH="${ROAD_CAM:-$(find_cam_by_name "$ROAD_CAM_NAME")}"
+WIDE_PATH="${WIDE_CAM:-$(find_cam_by_name "$WIDE_CAM_NAME")}"
+
+if [ -n "$ROAD_PATH" ]; then
+  echo "[launch] Road camera: $ROAD_PATH ($(readlink -f "$ROAD_PATH" 2>/dev/null))"
+else
+  echo "[launch] WARN: road camera not found by name '$ROAD_CAM_NAME'" >&2
+fi
+if [ -n "$WIDE_PATH" ]; then
+  echo "[launch] Wide camera: $WIDE_PATH ($(readlink -f "$WIDE_PATH" 2>/dev/null))"
+else
+  echo "[launch] WARN: wide camera not found by name '$WIDE_CAM_NAME'" >&2
+fi
+
 # 盲区电子后视镜：需先编译 camera/cam_blindspot（scons camera/cam_blindspot），
 # 摄像头路径见 camera/camera.json；进程由 manager 默认拉起，无需额外环境变量。
-BIG=1 USE_USBCAM=1 USE_CAMPATH=1 \
-  ROAD_CAM=pci-0000:c4:00.3-usb-0:1.1.1:1.0-video-index0 \
-  WIDE_CAM=pci-0000:c6:00.4-usb-0:1.2:1.0-video-index0 \
+# 传绝对路径（by-id）让 camerad 直接打开，USE_CAMPATH=0 表示不按 by-path 名称拼接。
+BIG=1 USE_USBCAM=1 USE_CAMPATH=0 \
+  ROAD_CAM="$ROAD_PATH" \
+  WIDE_CAM="$WIDE_PATH" \
   exec python3 openpilot/system/manager/manager.py
-
-# 前台运行系统管理器（exec），保证 Ctrl+C 直接传给 manager 使其正常退出
-# SCALE=1 USE_WEBCAM=1 BIG=1 ROAD_CAM=0 \
-#   exec python3 openpilot/system/manager/manager.py
