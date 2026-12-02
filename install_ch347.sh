@@ -329,11 +329,41 @@ detect_current() {
     echo "$current"
 }
 
+# setup 自动安装用：内核模块 + udev 规则存在即视为驱动已安装
+vendor_installed() {
+    [ -f "$MODULE_DIR/ch34x_pis.ko" ] || return 1
+    [ -f "/etc/udev/rules.d/99-ch347.rules" ] || return 1
+}
+
+libch347_installed() {
+    [ -f "/usr/local/lib/libch347.so" ] && return 0
+    ldconfig -p 2>/dev/null | grep -q 'libch347\.so' && return 0
+    return 1
+}
+
 # ============================================================
 # 主菜单
 # ============================================================
 
 CURRENT=$(detect_current)
+
+# setup 调用：CH347_NONINTERACTIVE=1 或 --auto，已装好则直接跳过
+if [[ "${CH347_NONINTERACTIVE:-}" == "1" || "${1:-}" == "--auto" ]]; then
+    if vendor_installed; then
+        echo "[auto] CH347 WCH 驱动已安装，跳过"
+        if ! libch347_installed; then
+            echo "[auto] 警告: libch347.so 未找到，CH347 用户态后端不可用（需手动提供）"
+        fi
+        exit 0
+    fi
+    if [[ "$CURRENT" == AYSTARIK* ]]; then
+        echo "[auto] 检测到 AYSTARIK 驱动已安装，保留现状，跳过"
+        exit 0
+    fi
+    echo "[auto] 未检测到完整 CH347 WCH 驱动，开始安装..."
+    install_vendor
+    exit 0
+fi
 
 echo ""
 echo "当前状态: ${CURRENT:-未安装}"

@@ -161,11 +161,40 @@ function install_python_deps() {
   source .venv/bin/activate
 }
 
+function install_standalone_tools() {
+  if ! is_ubuntu_pc; then
+    echo "[ ] standalone PC installers skipped (not Ubuntu PC)"
+    return 0
+  fi
+
+  local ch347="$ROOT/install_ch347.sh"
+  if [ -f "$ch347" ]; then
+    echo "[ ] checking CH347 driver..."
+    if [[ $(id -u) -eq 0 ]]; then
+      CH347_NONINTERACTIVE=1 bash "$ch347" || echo "[WARN] CH347 install failed, continuing"
+    else
+      sudo env CH347_NONINTERACTIVE=1 bash "$ch347" || echo "[WARN] CH347 install failed, continuing"
+    fi
+  fi
+
+  local icu="$ROOT/install_libicu66.sh"
+  if [ -f "$icu" ]; then
+    echo "[ ] checking libicu66..."
+    if [[ $(id -u) -eq 0 ]]; then
+      bash "$icu" || echo "[WARN] libicu66 install failed, continuing"
+    else
+      sudo bash "$icu" || echo "[WARN] libicu66 install failed, continuing"
+    fi
+  fi
+}
+
 # --- Main ---
 
 if [[ "$OSTYPE" == "linux-gnu"* ]]; then
   install_linux_deps
   echo "[ ] installed system dependencies t=$SECONDS"
+  install_standalone_tools
+  echo "[ ] checked standalone installers t=$SECONDS"
 elif [[ "$OSTYPE" == "darwin"* ]]; then
   if [[ $SHELL == "/bin/zsh" ]]; then
     RC_FILE="$HOME/.zshrc"
