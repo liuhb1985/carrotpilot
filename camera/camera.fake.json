@@ -1,0 +1,34 @@
+{
+  "debug": true,
+  "raw_conf_threshold": 0.5,
+  "nms_conf_threshold": 0.5,
+  "nms_threshold": 0.5,
+  "show_video": false,
+  "single_window": false,
+
+  "fake": true,
+  "model_path": "yolov5s.onnx",
+  "vitisai_config": "vaip_config.json",
+
+  "dashcam": {
+    "enabled": false,
+    "record_fps": 20,
+    "save_dir": "/tmp/blindspot_dashcam",
+    "segment_duration": 300,
+    "codec": "MJPG",
+    "max_disk_usage_gb": 50
+  },
+
+  "cameras": [
+    {
+      "device": "fake://left",
+      "sign": 0,
+      "car_detect": 0
+    },
+    {
+      "device": "fake://right",
+      "sign": 1,
+      "car_detect": 0
+    }
+  ]
+}

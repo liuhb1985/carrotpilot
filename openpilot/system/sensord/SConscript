@@ -1,0 +1,6 @@
+Import('env', 'arch', 'messaging', 'common')
+
+# ch347t.cc 依赖 linux/i2c-dev.h 与 PC 上的 USB-I2C 转接板，只在 PC Linux 上构建
+if arch not in ('Darwin', 'larch64'):
+  libs = [messaging, 'pthread', common, 'dl']
+  env.Program('ch347t', 'ch347t.cc', LIBS=libs)
