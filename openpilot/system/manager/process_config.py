@@ -127,9 +127,9 @@ procs = [
   PythonProcess("logmessaged", "openpilot.system.logmessaged", always_run),
 
   NativeProcess("camerad", "openpilot/system/camerad", ["./camerad"], driverview, enabled=not WEBCAM and not USBCAM),
-  PythonProcess("webcamerad", "openpilot.tools.webcam.camerad", driverview, enabled=WEBCAM),
-  # C++ 版 webcam camerad（带行车记录仪），USE_USBCAM=1 时启用
-  NativeProcess("usbcamerad", "openpilot/tools/webcam", ["./camerad"], driverview, enabled=USBCAM),
+  PythonProcess("webcamerad", "openpilot.tools.webcam.camerad", driverview, enabled=WEBCAM and not USBCAM),
+  # C++ 版 webcam camerad（带行车记录仪），USE_USBCAM=1 时启用；与 Python 路径互斥
+  NativeProcess("usbcamerad", "openpilot/tools/webcam", ["./camerad"], driverview, enabled=USBCAM and not WEBCAM),
   # USB 盲区摄像头采集 + YOLO 检测 + VisionIPC 推流（电子后视镜）
   NativeProcess("cam_blindspot", "camera", ["./cam_blindspot"], always_run, enabled=PC),
   PythonProcess("proclogd", "openpilot.system.proclogd", only_onroad, enabled=platform.system() != "Darwin"),

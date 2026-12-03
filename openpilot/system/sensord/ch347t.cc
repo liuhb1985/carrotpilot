@@ -76,6 +76,7 @@ static constexpr int DEFAULT_I2C_BUS = 19;
 
 static constexpr int REINIT_ERROR_THRESHOLD = 4;
 static constexpr int MAX_REINIT_ATTEMPTS = 2;
+static constexpr int MAX_STALE_FRAMES = 8;
 static constexpr int CH347_WAIT_SECONDS = 50;
 static constexpr int CH347_RECHECK_INTERVAL_MS = 2000;
 static constexpr int YAW_SAMPLE_TARGET = 150;
@@ -974,9 +975,11 @@ static void sensor_read_loop(
   int temp_ticks = 0;
   int consecutive_errors = 0;
   int reinit_attempts = 0;
+  int stale_frames = 0;
   bool send_stale = false;
   bool fresh_temperature = false;
   uint64_t last_log_t = 0;
+  uint64_t last_stale_log_t = 0;
   float last_printed_acc[3] = {0};
   float last_printed_gyro[3] = {0};
 
@@ -1016,6 +1019,9 @@ static void sensor_read_loop(
       // 一次性读取 12 字节连续寄存器（0x22 OUTX_L_G 到 0x2D OUTZ_H_XL）
       auto b = sensor.read_block(0x22, 12);
       if (b.size() >= 12) {
+        // 真正的新帧到达后清零 stale 历史，reinit 成功本身不算恢复。
+        stale_frames = 0;
+
         // 陀螺仪 (0x22 - 0x27)
         int16_t gx = static_cast<int16_t>(
             static_cast<uint16_t>(b[0]) |
@@ -1087,13 +1093,24 @@ static void sensor_read_loop(
       ++consecutive_errors;
 
       if (cache.have_acc || cache.have_gyro) {
-        send_stale = true;
-        cloudlog_e(WARNING, "system/sensord/ch347t.cc", 0,
-                   "sensor_read_loop",
-                   "%s: I2C error, sending stale data (%d/%d)",
-                   backend_name.c_str(),
-                   consecutive_errors,
-                   REINIT_ERROR_THRESHOLD);
+        const bool stale_limit_reached = stale_frames >= MAX_STALE_FRAMES;
+        if (!stale_limit_reached) {
+          ++stale_frames;
+          send_stale = true;
+        }
+
+        uint64_t stale_log_t = nanos_since_boot();
+        if (stale_log_t - last_stale_log_t > 1e9) {
+          cloudlog_e(WARNING, "system/sensord/ch347t.cc", 0,
+                     "sensor_read_loop",
+                     "%s: I2C error, stale %d/%d (errors %d)%s",
+                     backend_name.c_str(),
+                     stale_frames,
+                     MAX_STALE_FRAMES,
+                     consecutive_errors,
+                     stale_limit_reached ? ", publishing suppressed" : "");
+          last_stale_log_t = stale_log_t;
+        }
       }
 
       if (consecutive_errors >= REINIT_ERROR_THRESHOLD) {

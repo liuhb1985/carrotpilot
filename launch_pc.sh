@@ -20,7 +20,7 @@ cd "$PILOT_ROOT" || exit 1
 export PILOT_ROOT
 
 # 固定车型 + 跳过 panda 固件查询
-export FINGERPRINT="HONDA_ACCORD"
+export FINGERPRINT="HYUNDAI_SANTA_FE"
 export SKIP_FW_QUERY="1"
 
 # 本 checkout 独立的参数目录（想共用一套数据就删掉这行）
@@ -87,8 +87,17 @@ echo "[launch] sensord_ch347 binary: $SENSORD_CH347_BIN"
 
 # 盲区电子后视镜：需先编译 camera/cam_blindspot（scons camera/cam_blindspot），
 # 摄像头路径见 camera/camera.json；进程由 manager 默认拉起，无需额外环境变量。
-# 传绝对路径（by-id）让 camerad 直接打开，USE_CAMPATH=0 表示不按 by-path 名称拼接。
-BIG=1 USE_USBCAM=1 USE_CAMPATH=0 \
+# 传绝对路径（by-id）让 camerad 直接打开；USE_CAMPATH 留空，避免数字索引被当成 by-path 名称。
+# 默认走 C++ usbcamerad；外部指定 USE_WEBCAM=1 时改走 Python webcamerad，两者互斥。
+if [ -n "${USE_WEBCAM:-}" ]; then
+  unset USE_USBCAM
+  export USE_WEBCAM=1
+else
+  unset USE_WEBCAM
+  export USE_USBCAM=1
+fi
+
+BIG=1 USE_CAMPATH= \
   ROAD_CAM="$ROAD_PATH" \
   WIDE_CAM="$WIDE_PATH" \
   exec python3 openpilot/system/manager/manager.py

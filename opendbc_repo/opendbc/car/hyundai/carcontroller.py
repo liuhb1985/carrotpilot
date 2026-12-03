@@ -615,10 +615,14 @@ class CarController(CarControllerBase):
         else:
           can_sends.extend(self.create_button_messages(CC, CS, use_clu11=False))
     else:
+      # 胜达四变体：横向激活时点亮仪表绿色图标（LKAS11 绿车+车道、LFAHDA_MFC 绿方向盘）
+      santa_fe = self.CP.carFingerprint in (CAR.HYUNDAI_SANTA_FE, CAR.HYUNDAI_SANTA_FE_2022,
+                                           CAR.HYUNDAI_SANTA_FE_HEV_2022, CAR.HYUNDAI_SANTA_FE_PHEV_2022)
       if CS.lkas11 is not None:
         if self.lkas11_active:
+          lkas_icon_enabled = CC.enabled or (CC.latActive and santa_fe)
           can_sends.append(hyundaican.create_lkas11(self.packer, self.frame, self.CP, apply_torque, apply_steer_req,
-                                                    torque_fault, CS.lkas11, sys_warning, sys_state, CC.enabled,
+                                                    torque_fault, CS.lkas11, sys_warning, sys_state, lkas_icon_enabled,
                                                     hud_control.leftLaneVisible, hud_control.rightLaneVisible,
                                                     left_lane_warning, right_lane_warning, self.is_ldws_car,
                                                     dm_alert=hud_control.driverMonitoringAlert))
@@ -646,8 +650,8 @@ class CarController(CarControllerBase):
                                                 CC.cruiseControl.override, use_fca, self.CP, CS, self.soft_hold_mode))
 
 
-      # 20 Hz LFA MFA message
-      if self.frame % 5 == 0 and self.CP.flags & HyundaiFlags.SEND_LFA.value:
+      # 20 Hz LFA MFA message（胜达强制发送，LFA_Icon_State 随 CC.latActive 变绿）
+      if self.frame % 5 == 0 and (self.CP.flags & HyundaiFlags.SEND_LFA.value or santa_fe):
         can_sends.append(hyundaican.create_lfahda_mfc(self.packer, CC, self.blinking_signal))
 
       # 5 Hz ACC options

@@ -75,7 +75,7 @@ if not ffmpeg_shared:
 allowed_system_libs = {
   "EGL", "GLESv2", "GL",
   "Qt5Charts", "Qt5Core", "Qt5Gui", "Qt5Widgets",
-  "dl", "drm", "gbm",  "m", "pthread",
+  "dl", "drm", "gbm",  "m", "pthread", "turbojpeg",
 }
 
 def _resolve_lib(env, name):

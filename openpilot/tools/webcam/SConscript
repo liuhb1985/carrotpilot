@@ -1,0 +1,9 @@
+Import('env', 'arch', 'messaging', 'common', 'visionipc')
+
+# Current VisionIpcServer has no OpenCL constructor; use the plain CPU-buffer API.
+libs = [common, messaging, visionipc, "turbojpeg", "avformat", "avcodec", "avutil"]
+#sudo apt install -y libturbojpeg0-dev
+
+if arch == "x86_64":
+  camera_obj = env.Object([ 'camera.cc', 'camerad.cc'])
+  env.Program('camerad', ['main.cc', camera_obj], LIBS=libs)
