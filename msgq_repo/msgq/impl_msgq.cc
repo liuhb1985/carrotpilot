@@ -139,6 +139,10 @@ bool PubSocket::all_readers_updated() {
   return msgq_all_readers_updated(q);
 }
 
+bool PubSocket::has_subscribers() {
+  return q != nullptr && (*q->num_readers > 0);
+}
+
 PubSocket::~PubSocket(){
   if (q != NULL){
     msgq_close_queue(q);

@@ -13,133 +13,69 @@ extern "C" {
 #define COUNT_VIDEOS (60*7)
 
 
-// decode_jpeg output NV12
-bool decode_jpeg(const void* mjpeg_data, size_t mjpeg_size, std::vector<uint8_t>& yuv, std::vector<uint8_t>& nv12, int& width, int& height, tjhandle handle) {
-    if (!handle) {
-        std::cerr << "Invalid JPEG handle" << std::endl;
-        return false;
-    }
+namespace {
 
-    int jpegSubsamp = 0;
-    if (tjDecompressHeader2(handle, (unsigned char*)mjpeg_data, mjpeg_size, &width, &height, &jpegSubsamp) < 0) {
-        std::cerr << "Failed to read JPEG header: " << tjGetErrorStr2(handle) << std::endl;
-        return false;
-    }
+bool decode_mjpeg_to_nv12(const void* mjpeg_data, size_t mjpeg_size,
+                          std::vector<uint8_t>& nv12, int width, int height) {
+  if (mjpeg_data == nullptr || mjpeg_size == 0 || width <= 0 || height <= 0) {
+    return false;
+  }
 
-    if (width <= 0 || height <= 0) {
-        std::cerr << "Invalid JPEG dimensions: " << width << "x" << height << std::endl;
-        return false;
-    }
+  const size_t y_size = static_cast<size_t>(width) * height;
+  nv12.resize(y_size * 3 / 2);
 
-    if (!handle || !mjpeg_data || mjpeg_size == 0) {
-        std::cerr << "Failed to mjpeg_data JPEG error" << std::endl;
-        return false;
-    }
+  int ret = libyuv::MJPGToNV12((const uint8_t*)mjpeg_data, mjpeg_size,
+                               nv12.data(), width,
+                               nv12.data() + y_size, width,
+                               width, height, width, height);
+  if (ret != 0) {
+    std::cerr << "[READING-LOOP] MJPGToNV12 failed (ret=" << ret << ")" << std::endl;
+    return false;
+  }
+  return true;
+}
 
-    int y_size = width * height;
-    if (jpegSubsamp == TJSAMP_422) {
-        // printf("TJSAMP_422 \n");
-         // 计算大小
-        int uv_size = (jpegSubsamp == TJSAMP_422) ? (width / 2) * height : (width / 2) * (height / 2);
+}  // namespace
 
-        // 分配缓冲区
-        unsigned char *yuv422 = yuv.data(); // YUV422 平面
-        unsigned char *nv = nv12.data();     // NV12 缓冲区
-        uint8_t *y_ptr = nv;
-        uint8_t *uv_ptr = nv + y_size;
-        uint8_t *u_plane = yuv422 + y_size;
-        uint8_t *v_plane = u_plane + uv_size;
+std::map<VisionStreamType, FrameInfo> camera::m_shared_frame_info;
+std::mutex camera::m_shared_frame_mutex;
+std::condition_variable camera::m_frame_ready_cv;
 
-        // 解码 JPEG 到 YUV422 平面
-        unsigned char *planes[3] = { yuv422, u_plane, v_plane };
-        int strides[3] = { width, width / 2, width / 2 };
-        if (tjDecompressToYUVPlanes(handle, (unsigned char*)mjpeg_data, mjpeg_size, planes, width, strides, height, 0) != 0) {
-            printf("Error decoding JPEG to YUV planes: %s\n", tjGetErrorStr2(handle));
-            return false;
-        }
+void camera::update_shared_frame(VisionStreamType type, uint64_t timestamp_sof, uint64_t timestamp_eof) {
+  std::lock_guard<std::mutex> lock(m_shared_frame_mutex);
+  FrameInfo& info = m_shared_frame_info[type];
+  info.timestamp_sof = timestamp_sof;
+  info.timestamp_eof = timestamp_eof;
+  info.ready = true;
+  m_frame_ready_cv.notify_all();
+}
 
-        // 复制 Y 平面
-        memcpy(y_ptr, yuv422, y_size);
-
-        // 转换 U 和 V 到 NV12 UV 平面（4:2:2 到 4:2:0）
-        int nv12_uv_size = (width / 2) * (height / 2);
-        for (int i = 0; i < nv12_uv_size - 15; i += 16) {
-            int src_idx = (i / (width / 2)) * 2 * (width / 2) + (i % (width / 2)); // 取偶数行
-            __m128i u = _mm_loadu_si128((__m128i*)(u_plane + src_idx));
-            __m128i v = _mm_loadu_si128((__m128i*)(v_plane + src_idx));
-            __m128i uv_lo = _mm_unpacklo_epi8(u, v);
-            __m128i uv_hi = _mm_unpackhi_epi8(u, v);
-            _mm_storeu_si128((__m128i*)(uv_ptr + 2 * i), uv_lo);
-            _mm_storeu_si128((__m128i*)(uv_ptr + 2 * i + 16), uv_hi);
-        }
-        // 处理剩余像素
-        for (int i = (nv12_uv_size / 16) * 16; i < nv12_uv_size; i++) {
-            int src_idx = (i / (width / 2)) * 2 * (width / 2) + (i % (width / 2));
-            uv_ptr[2 * i] = u_plane[src_idx];
-            uv_ptr[2 * i + 1] = v_plane[src_idx];
-        }
-    } else {
-        printf("tjDecompressToYUV2 \n");
-        // 直接解码到 YUV420P（接近 NV12）
-        if (tjDecompressToYUV2(handle, (unsigned char*)mjpeg_data, mjpeg_size, yuv.data(), width, 1, height, TJFLAG_ACCURATEDCT ) < 0) {//TJFLAG_FASTDCT| TJFLAG_FASTUPSAMPLE
-            std::cerr << "Failed to decompress JPEG: " << tjGetErrorStr2(handle) << std::endl;
-            nv12.resize(0);
-            return false;
-        }
-
-        if (nv12.size() == 0) {
-            int uv_size = width * height / 2;
-            std::cerr << "start alloc " << y_size + uv_size << std::endl;
-            nv12.resize(y_size + uv_size);
-        }
-
-        const uint8_t* u_ptr = yuv.data() + y_size;
-        const uint8_t* v_ptr = u_ptr + (y_size / 4);
-        uint8_t* uv_ptr = nv12.data() + y_size;
-
-         memcpy(nv12.data(), yuv.data(), y_size);
-        int uv_size = y_size / 4;
-
-         for (int i = 0; i < uv_size; i += 16) {
-             __m128i u = _mm_loadu_si128((__m128i*)(u_ptr + i)); // 加载 16 个 U
-             __m128i v = _mm_loadu_si128((__m128i*)(v_ptr + i)); // 加载 16 个 V
-             __m128i uv_lo = _mm_unpacklo_epi8(u, v);  // [U0,V0,...,U7,V7]
-             __m128i uv_hi = _mm_unpackhi_epi8(u, v);  // [U8,V8,...,U15,V15]
-             _mm_storeu_si128((__m128i*)(uv_ptr + 2 * i), uv_lo);
-             _mm_storeu_si128((__m128i*)(uv_ptr + 2 * i + 16), uv_hi);
-         }
-
-        for (size_t i = (uv_size / 16) * 16; i < uv_size; ++i) {
-            uv_ptr[2 * i] = u_ptr[i];
-            uv_ptr[2 * i + 1] = v_ptr[i];
-        }
-    }
-
-    return true;
+bool camera::get_shared_frame(VisionStreamType type, uint64_t& timestamp_sof, uint64_t& timestamp_eof) {
+  std::lock_guard<std::mutex> lock(m_shared_frame_mutex);
+  auto it = m_shared_frame_info.find(type);
+  if (it == m_shared_frame_info.end() || !it->second.ready) {
+    return false;
+  }
+  timestamp_sof = it->second.timestamp_sof;
+  timestamp_eof = it->second.timestamp_eof;
+  return true;
 }
 
 camera::camera(const char* device, const char* type, int width, int height, int fps, const std::string& output_prefix)
       : m_device(device), m_type(type), m_width(width), m_height(height),
-      m_fps(fps), m_output_prefix(output_prefix),m_pm(NULL),
+      m_fps(fps), m_output_prefix(output_prefix), m_frame_sof(0), m_frame_eof(0),
       m_current_exposure(0) {
 
     if (m_type == "roadCameraState") {
-        m_pm = new PubMaster({"roadCameraState"});
         m_type_vision = VISION_STREAM_ROAD;
     } else if (m_type == "driverCameraState") {
-        m_pm = new PubMaster({"driverCameraState"});
         m_type_vision = VISION_STREAM_DRIVER;
     } else {
-        m_pm = new PubMaster({"wideRoadCameraState"});
         m_type_vision = VISION_STREAM_WIDE_ROAD;
     }
 }
 
 camera::~camera() {
-    if (m_pm) {
-        delete m_pm;
-        m_pm = nullptr;
-    }
 }
 
 // open camera
@@ -315,60 +251,65 @@ bool camera::read_frame(std::vector<void*>& buffers, std::vector<size_t>& buffer
 
 // reading loop from camera
 void camera::reading_loop(int fd) {
+    (void)fd;
     auto start = nanos_since_boot();
-    // int count = 0;
     int count_empty = 0;
-    m_jpeg_handle = tjInitDecompress();
-    m_yuv_data.resize(m_width*m_height + m_width*m_height/2);
+    int consecutive_failures = 0;
+    std::cout << "[READING-LOOP] Started for " << m_type << std::endl;
 
-    std::vector<uint8_t> yuv420_data;
+    m_yuv_data.resize(static_cast<size_t>(m_width) * m_height * 3 / 2);
     std::vector<uint8_t> nv12_data;
-    yuv420_data.resize(m_width*m_height + m_width*m_height);
-    nv12_data.resize(m_width*m_height + m_width*m_height/2);
+    nv12_data.resize(static_cast<size_t>(m_width) * m_height * 3 / 2);
+
+    auto reinitialize = [&]() -> bool {
+        std::cerr << "[READING-LOOP] Too many failures, reinitializing " << m_type << std::endl;
+        close_camera();
+        if (!init_cam()) {
+            std::cerr << "[READING-LOOP] Reinitialization failed for " << m_type << std::endl;
+            return false;
+        }
+        std::cout << "[READING-LOOP] Reinitialized successfully " << m_type << std::endl;
+        return true;
+    };
 
     while (!m_do_exit) {
         void* mjpeg_data = nullptr;
         size_t mjpeg_size = 0;
 
         if (!read_frame(m_buffers, m_buffer_sizes, mjpeg_data, mjpeg_size)) {
+            if (++consecutive_failures > 30 && !reinitialize()) {
+                exit(-2);
+            }
             continue;
         }
 
         auto frame_sof = nanos_since_boot();
-        int yuv_width, yuv_height;
-
-        if (!decode_jpeg(mjpeg_data, mjpeg_size, yuv420_data, nv12_data, yuv_width, yuv_height, m_jpeg_handle)) {
-            std::cerr << "decode jpeg failed." << std::endl;
-            count_empty++;
-            printf("%s count empty=%d mjpeg_size=%ld \n", m_type.c_str(), count_empty, mjpeg_size);
-            if (count_empty > 30) {
+        if (!decode_mjpeg_to_nv12(mjpeg_data, mjpeg_size, nv12_data, m_width, m_height)) {
+            std::cerr << "[READING-LOOP] Decode failed for " << m_type
+                      << " count_empty=" << ++count_empty
+                      << " mjpeg_size=" << mjpeg_size << std::endl;
+            if (++consecutive_failures > 30 && !reinitialize()) {
                 exit(-2);
             }
-
             continue;
         }
         count_empty = 0;
+        consecutive_failures = 0;
+        auto frame_eof = nanos_since_boot();
 
-        // update m_yuv_data
         {
             std::lock_guard<std::mutex> lk(m_mutex);
             m_frame_sof = frame_sof;
-            if (nv12_data.size() != m_yuv_data.size())
-            {
-                std::cerr << "m_yuv_data.resize. " << std::endl;
+            if (nv12_data.size() != m_yuv_data.size()) {
                 m_yuv_data.resize(nv12_data.size());
             }
-
             memcpy(m_yuv_data.data(), nv12_data.data(), nv12_data.size());
-
-            m_frame_eof = nanos_since_boot();
+            m_frame_eof = frame_eof;
         }
+        update_shared_frame(m_type_vision, frame_sof, frame_eof);
 
-        // count ++;
         auto tm = nanos_since_boot() - start;
-        if (tm/(1000*1000) >= 1000) {
-            // printf("%s fps = %d\n", m_type.c_str(), count);
-            // count = 0;
+        if (tm / (1000 * 1000) >= 1000) {
             start = nanos_since_boot();
         }
 
@@ -380,18 +321,36 @@ void camera::reading_loop(int fd) {
 
         usleep(100);
     }
+    std::cout << "[READING-LOOP] Exiting for " << m_type << std::endl;
 }
 
 // Send yuv
-void camera::send_yuv(uint32_t frame_id, VisionIpcServer &vipc_server) {
+void camera::send_yuv(uint32_t frame_id, VisionIpcServer &vipc_server, PubMaster &pm,
+                      DashcamRecorder *dashcam, const DashcamOverlayInfo &overlay,
+                      bool use_wide_cam) {
   auto cur_yuv_buf = vipc_server.get_buffer(m_type_vision);
   cur_yuv_buf->set_frame_id(frame_id);
+
+  uint64_t timestamp_sof = m_frame_sof;
+  uint64_t timestamp_eof = m_frame_eof;
+  uint64_t shared_sof = 0;
+  uint64_t shared_eof = 0;
+  if (get_shared_frame(m_type_vision, shared_sof, shared_eof)) {
+    timestamp_sof = shared_sof;
+    timestamp_eof = shared_eof;
+  }
 
   {
     static int count_err = 0;
     std::lock_guard<std::mutex> lk(m_mutex);
     if (!m_yuv_data.empty()) {
         memcpy(cur_yuv_buf->addr, m_yuv_data.data(), m_yuv_data.size());
+        const bool dashcam_source = use_wide_cam
+          ? (m_type_vision == VISION_STREAM_WIDE_ROAD)
+          : (m_type_vision == VISION_STREAM_ROAD);
+        if (dashcam != nullptr && dashcam_source) {
+          dashcam->write_frame(m_yuv_data.data(), timestamp_sof, timestamp_eof, overlay);
+        }
         count_err = 0;
     } else {
         std::cerr << "Error: send_yuv, m_yuv_data.empty() " << m_type << std::endl;
@@ -402,30 +361,39 @@ void camera::send_yuv(uint32_t frame_id, VisionIpcServer &vipc_server) {
     }
   }
 
-  auto timestamp_sof = (uint64_t)(frame_id*0.05*1000000000);//m_frame_sof;//
-  VisionIpcBufExtra extra = {frame_id, timestamp_sof, timestamp_sof};//m_frame_eof
+  VisionIpcBufExtra extra = {frame_id, timestamp_sof, timestamp_eof};
   vipc_server.send(cur_yuv_buf, &extra, false);
 
+  const float processing_time = (timestamp_eof > timestamp_sof)
+    ? static_cast<float>(timestamp_eof - timestamp_sof) / 1000000.0f : 0.0f;
   MessageBuilder msg;
   if (VISION_STREAM_ROAD == m_type_vision) {
     auto cam_s = msg.initEvent().initRoadCameraState();
     cam_s.setFrameId(frame_id);
+    cam_s.setTimestampSof(timestamp_sof);
+    cam_s.setTimestampEof(timestamp_eof);
+    cam_s.setProcessingTime(processing_time);
     std::vector<float> data = {1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
     cam_s.setTransform(kj::ArrayPtr<const float>(data.data(), data.size()));
   } else if (VISION_STREAM_WIDE_ROAD == m_type_vision) {
     auto cam_s = msg.initEvent().initWideRoadCameraState();
     cam_s.setFrameId(frame_id);
+    cam_s.setTimestampSof(timestamp_sof);
+    cam_s.setTimestampEof(timestamp_eof);
+    cam_s.setProcessingTime(processing_time);
     std::vector<float> data = {1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
     cam_s.setTransform(kj::ArrayPtr<const float>(data.data(), data.size()));
   }else {
     auto cam_s = msg.initEvent().initDriverCameraState();
     cam_s.setFrameId(frame_id);
+    cam_s.setTimestampSof(timestamp_sof);
+    cam_s.setTimestampEof(timestamp_eof);
+    cam_s.setProcessingTime(processing_time);
     std::vector<float> data = {1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
     cam_s.setTransform(kj::ArrayPtr<const float>(data.data(), data.size()));
   }
 
-  assert(m_pm != NULL);
-  m_pm->send(m_type.c_str(), msg);
+  pm.send(m_type.c_str(), msg);
 }
 
 void camera::saving_loop() {
@@ -709,7 +677,9 @@ bool camera::run() {
     // reading_loop
     std::vector<std::thread> threads;
     threads.emplace_back(&camera::reading_loop, this, std::ref(m_fd));
-    threads.emplace_back(&camera::saving_loop, this);
+    if (!m_output_prefix.empty()) {
+      threads.emplace_back(&camera::saving_loop, this);
+    }
     for (auto& t : threads) {
       t.detach();
     }

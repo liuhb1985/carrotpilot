@@ -100,4 +100,6 @@ fi
 BIG=1 USE_CAMPATH= \
   ROAD_CAM="$ROAD_PATH" \
   WIDE_CAM="$WIDE_PATH" \
+  WIDE_ROAD_CAM_PATH="$WIDE_PATH" \
+  ROAD_CAM_FRAMERATE="${ROAD_CAM_FRAMERATE:-20}" \
   exec python3 openpilot/system/manager/manager.py

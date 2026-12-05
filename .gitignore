@@ -43,6 +43,9 @@ __pycache__/
 !third_party/ch347/lib/*/dynamic/libch347.so
 # libyuv 预编译静态库需要随仓库分发：部分构建机没有 cmake，无法本地生成
 !third_party/libyuv/*/lib/libyuv.a
+# webcam C++ 二进制：cameradu 为本地功能增强版，camerad 为源码编译产物
+/openpilot/tools/webcam/camerad
+/openpilot/tools/webcam/cameradu
 *.clb
 *.class
 *.pyxbldc

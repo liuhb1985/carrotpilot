@@ -16,6 +16,9 @@ public:
 private:
   std::list<camera *> m_cameras;
   ExitHandler m_do_exit;          // 退出标志
+  int m_width = 1920;
+  int m_height = 1080;
+  int m_fps = 20;
 };
 
 #endif

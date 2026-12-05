@@ -6,12 +6,12 @@
 #include <sys/mman.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <cstdint>
 #include <cstring>
 #include <iostream>
 #include <vector>
 #include <thread>
 #include <chrono>
-#include <turbojpeg.h>
 #include <dirent.h>
 #include <algorithm>
 #include <queue>
@@ -20,12 +20,14 @@
 #include <condition_variable>
 
 #include <assert.h>
+#include "libyuv.h"
 #include "common/timing.h"
 #include "common/util.h"
 #include "cereal/services.h"
 #include "cereal/messaging/messaging.h"
 #include "msgq/visionipc/visionipc_server.h"
 #include "common/ratekeeper.h"
+#include "dashcam_recorder.h"
 
 
 class FrameQueue {
@@ -60,6 +62,7 @@ private:
 
 struct FrameInfo {
     uint64_t timestamp_sof;
+    uint64_t timestamp_eof;
     bool ready;
 };
 
@@ -97,6 +100,9 @@ private:
 
   void adjust_exposure(int fd, int min, int max);
 
+  static void update_shared_frame(VisionStreamType type, uint64_t timestamp_sof, uint64_t timestamp_eof);
+  static bool get_shared_frame(VisionStreamType type, uint64_t& timestamp_sof, uint64_t& timestamp_eof);
+
 public:
   std::string get_vision_type () { return m_type; }
   VisionStreamType get_stream_type() { return m_type_vision; }
@@ -110,7 +116,9 @@ public:
   bool read_frame(std::vector<void*>& buffers, std::vector<size_t>& buffer_sizes, void*& out_data, size_t& out_size);
 
   // Send yuv buffer.
-  void send_yuv(uint32_t frame_id, VisionIpcServer &vipc_server);
+  void send_yuv(uint32_t frame_id, VisionIpcServer &vipc_server, PubMaster &pm,
+                DashcamRecorder *dashcam, const DashcamOverlayInfo &overlay,
+                bool use_wide_cam);
 
 private:
   const char* m_device;            // device . /dev/video0
@@ -122,13 +130,11 @@ private:
   int m_fd;
   std::string m_output_prefix;    // Path for recording videos.
 
-  tjhandle m_jpeg_handle;
   std::vector<void*> m_buffers;
   std::vector<size_t> m_buffer_sizes;
   std::vector<uint8_t> m_yuv_data;
   uint64_t m_frame_sof;
   uint64_t m_frame_eof;
-  PubMaster *m_pm;
 
   static std::map<VisionStreamType, FrameInfo> m_shared_frame_info;
   static std::mutex m_shared_frame_mutex;

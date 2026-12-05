@@ -64,6 +64,11 @@ void VisionIpcServer::create_buffers_with_sizes(VisionStreamType type, size_t nu
   sockets[type] = PubSocket::create(msg_ctx, get_endpoint_name(name, type), false);
 }
 
+bool VisionIpcServer::has_subscribers(VisionStreamType type) {
+  auto it = sockets.find(type);
+  return it != sockets.end() && it->second != nullptr && it->second->has_subscribers();
+}
+
 
 void VisionIpcServer::start_listener(){
   listener_thread = std::thread(&VisionIpcServer::listener, this);
