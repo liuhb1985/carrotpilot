@@ -6,6 +6,7 @@
 #include "dashcam_recorder.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -35,11 +36,18 @@ static bool dashcam_enabled() {
   if (env != nullptr && env[0] != '\0') {
     return parse_bool_value(env);
   }
-  const std::string param = Params().get("ENABLE_DASHCAM");
+  const std::string param = Params().get("DashcamEnabled");
   if (!param.empty()) {
     return parse_bool_value(param);
   }
   return false;
+}
+
+static bool dashcam_prefer_wide() {
+  const char* env = std::getenv("DASHCAM_CAMERA");
+  std::string value = (env != nullptr && env[0] != '\0') ? env : Params().get("DashcamCamera");
+  std::transform(value.begin(), value.end(), value.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  return value == "wide" || value == "wideroad" || value == "wide_road" || value == "1";
 }
 
 static bool legacy_saving_enabled() {
@@ -193,6 +201,7 @@ void camerad::camera_runner() {
   uint32_t frame_id = 1;
   uint64_t last_wait_log_ns = 0;
   uint64_t last_fps_log_ns = 0;
+  bool modeld_connected = false;
   std::cout << "[CAMERA-RUNNER] Started, controlling " << m_cameras.size() << " camera(s)" << std::endl;
 
   while (!m_do_exit) {
@@ -216,9 +225,11 @@ void camerad::camera_runner() {
     }
 
     const DashcamOverlayInfo overlay = read_dashcam_overlay(sm);
+    bool all_connected = !m_cameras.empty();
     for (camera *cam : m_cameras) {
       const VisionStreamType stream = cam->get_stream_type();
       if (!vipc_server.has_subscribers(stream)) {
+        all_connected = false;
         if (now - last_wait_log_ns >= 1000000000ULL) {
           std::cout << "[CAMERA-RUNNER] Waiting for modeld to connect (stream=" << stream << ")" << std::endl;
           last_wait_log_ns = now;
@@ -228,6 +239,10 @@ void camerad::camera_runner() {
       cam->send_yuv(frame_id, vipc_server, pm,
                     __dashcam_active ? __dashcam_recorder : nullptr,
                     overlay, __use_wide_cam);
+    }
+    if (all_connected && !modeld_connected) {
+      modeld_connected = true;
+      std::cout << "[CAMERA-RUNNER] modeld connected, starting frames" << std::endl;
     }
 
     frame_id++;
@@ -249,6 +264,11 @@ void camerad::run() {
   const char* fps_env = getenv("ROAD_CAM_FRAMERATE");
   const char* storage_env = getenv("DASHCAM_MAX_STORAGE_GB");
   const char* segment_env = getenv("DASHCAM_SEGMENT_SEC");
+  const char* pci_path = getenv("PCI_PATH");
+  const char* video_number = getenv("VIDEO_NUMBER");
+  const char* debug_env = getenv("CAMERAD_DEBUG");
+  const char* disable_road_env = getenv("DISABLE_ROAD");
+  const char* disable_wide_env = getenv("DISABLE_WIDE_ROAD");
 
   m_width = cam_width_env ? atoi(cam_width_env) : CAM_WIDTH;
   m_height = cam_height_env ? atoi(cam_height_env) : CAM_HEIGHT;
@@ -262,13 +282,25 @@ void camerad::run() {
   if (__dashcam_max_storage <= 0.0) __dashcam_max_storage = 16.0;
   if (__dashcam_segment_sec <= 0) __dashcam_segment_sec = 60;
 
-  std::string device_path0 = resolve_camera_path(road_cam);
+  std::string road_source = (road_cam && road_cam[0] != '\0') ? road_cam
+    : ((video_number && video_number[0] != '\0') ? video_number
+    : ((pci_path && pci_path[0] != '\0') ? pci_path : "0"));
+  std::string device_path0 = resolve_camera_path(road_source.c_str());
   if (device_path0.empty()) device_path0 = "/dev/video0";
 
   const char* wide_source = (wide_path_env && wide_path_env[0] != '\0') ? wide_path_env : wide_cam;
   std::string device_path1 = resolve_camera_path(wide_source);
-  const bool wide_enabled = wide_source && wide_source[0] != '\0' && !device_path1.empty();
-  __use_wide_cam = wide_enabled;
+  const bool disable_road = disable_road_env && parse_bool_value(disable_road_env);
+  const bool disable_wide = disable_wide_env && parse_bool_value(disable_wide_env);
+  const bool wide_enabled = !disable_wide && wide_source && wide_source[0] != '\0' && !device_path1.empty();
+  __use_wide_cam = wide_enabled && dashcam_prefer_wide();
+
+  if (debug_env && parse_bool_value(debug_env)) {
+    std::cout << "[CAMERAD_DEBUG] road_source=" << road_source
+              << " road_device=" << device_path0
+              << " wide_device=" << (wide_enabled ? device_path1 : std::string("disabled"))
+              << " fps=" << m_fps << std::endl;
+  }
 
   DashcamRecorder dashcam;
   __dashcam_recorder = &dashcam;
@@ -289,8 +321,10 @@ void camerad::run() {
   const char* videos_path = getenv("PATH_VIDEOS");
   std::string output_prefix = (!dashcam_ready && legacy_saving_enabled())
     ? (videos_path ? videos_path : PATH_VIDEOS) : "";
-  camera *cam_road = new camera(device_path0.c_str(), "roadCameraState", m_width, m_height, m_fps, output_prefix);
-  m_cameras.push_back(cam_road);
+  if (!disable_road) {
+    camera *cam_road = new camera(device_path0.c_str(), "roadCameraState", m_width, m_height, m_fps, output_prefix);
+    m_cameras.push_back(cam_road);
+  }
 #endif
 
 #ifdef USE_WIDEROADCAMERASTATE

@@ -4,6 +4,7 @@
 #include <linux/videodev2.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/select.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <cstdint>
@@ -113,6 +114,8 @@ public:
 
   bool run();
 
+  uint64_t get_latest_sof();
+
   bool read_frame(std::vector<void*>& buffers, std::vector<size_t>& buffer_sizes, void*& out_data, size_t& out_size);
 
   // Send yuv buffer.
@@ -133,6 +136,7 @@ private:
   std::vector<void*> m_buffers;
   std::vector<size_t> m_buffer_sizes;
   std::vector<uint8_t> m_yuv_data;
+  std::vector<uint8_t> m_mjpeg_data;
   uint64_t m_frame_sof;
   uint64_t m_frame_eof;
 

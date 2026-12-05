@@ -61,6 +61,12 @@ bool camera::get_shared_frame(VisionStreamType type, uint64_t& timestamp_sof, ui
   return true;
 }
 
+uint64_t camera::get_latest_sof() {
+  uint64_t sof = 0;
+  uint64_t eof = 0;
+  return get_shared_frame(m_type_vision, sof, eof) ? sof : m_frame_sof;
+}
+
 camera::camera(const char* device, const char* type, int width, int height, int fps, const std::string& output_prefix)
       : m_device(device), m_type(type), m_width(width), m_height(height),
       m_fps(fps), m_output_prefix(output_prefix), m_frame_sof(0), m_frame_eof(0),
@@ -83,7 +89,26 @@ int camera::open_camera(const char* device) {
     m_fd = open(device, O_RDWR);
 
     if (m_fd == -1) {
-        std::cerr << "Failed to open device: " << device << " (errno=" << errno << ": " << strerror(errno) << ")" << std::endl;
+        std::cerr << "[CAMERA] Failed to open device: " << device
+                  << " (errno=" << errno << ": " << strerror(errno) << ")" << std::endl;
+        return -1;
+    }
+    std::cout << "[CAMERA] Device: " << device << std::endl;
+
+    v4l2_capability cap = {};
+    if (ioctl(m_fd, VIDIOC_QUERYCAP, &cap) == -1) {
+        std::cerr << "[CAMERA] VIDIOC_QUERYCAP failed: " << strerror(errno) << std::endl;
+        close_camera();
+        return -1;
+    }
+    if (!(cap.capabilities & V4L2_CAP_VIDEO_CAPTURE)) {
+        std::cerr << "[CAMERA] Device does not support video capture" << std::endl;
+        close_camera();
+        return -1;
+    }
+    if (!(cap.capabilities & V4L2_CAP_STREAMING)) {
+        std::cerr << "[CAMERA] Device does not support streaming I/O" << std::endl;
+        close_camera();
         return -1;
     }
 
@@ -100,12 +125,21 @@ bool camera::set_camera_format(int fd, int width, int height, uint32_t pixel_for
     format.fmt.pix.field = V4L2_FIELD_ANY;
 
     if (ioctl(fd, VIDIOC_S_FMT, &format) == -1) {
-        std::cerr << "Failed to set format to " << width << "x" << height << " MJPEG (errno=" << errno << ": " << strerror(errno) << ")" << std::endl;
+        std::cerr << "[CAMERA] VIDIOC_S_FMT failed: " << strerror(errno) << std::endl;
         return false;
     }
     if (format.fmt.pix.pixelformat != pixel_format) {
-        std::cerr << "The camera does not support the requested format (MJPEG)." << std::endl;
+        char fourcc[5] = {};
+        memcpy(fourcc, &format.fmt.pix.pixelformat, 4);
+        std::cerr << "[CAMERA] Device does not support MJPEG! Got: " << fourcc << std::endl;
         return false;
+    }
+    if (format.fmt.pix.width != static_cast<uint32_t>(width) ||
+        format.fmt.pix.height != static_cast<uint32_t>(height)) {
+        std::cout << "[CAMERA] Resolution adjusted: " << format.fmt.pix.width
+                  << "x" << format.fmt.pix.height << std::endl;
+        m_width = format.fmt.pix.width;
+        m_height = format.fmt.pix.height;
     }
     return true;
 }
@@ -125,12 +159,12 @@ bool camera::set_frame_rate(int fd, int fps) {
     parm.parm.capture.timeperframe.numerator = 1;
     parm.parm.capture.timeperframe.denominator = fps;
     if (ioctl(fd, VIDIOC_S_PARM, &parm) == -1) {
-        std::cerr << "Failed to set fps as " << fps << " FPS" << std::endl;
+        std::cerr << "[CAMERA] VIDIOC_S_PARM failed: " << strerror(errno) << std::endl;
         return false;
     }
     if (ioctl(fd, VIDIOC_G_PARM, &parm) != -1) {
         int set_fps = parm.parm.capture.timeperframe.denominator / parm.parm.capture.timeperframe.numerator;
-        std::cout << "current " << set_fps << " FPS" << std::endl;
+        std::cout << "[CAMERA] Framerate: " << set_fps << std::endl;
     }
 
     return true;
@@ -179,7 +213,7 @@ bool camera::init_mmap(int fd, std::vector<void*>& buffers, std::vector<size_t>&
     req.count = 4;
 
     if (ioctl(fd, VIDIOC_REQBUFS, &req) == -1) {
-        std::cerr << "Failed to request buff" << std::endl;
+        std::cerr << "[CAMERA] VIDIOC_REQBUFS failed: " << strerror(errno) << std::endl;
         return false;
     }
 
@@ -193,17 +227,18 @@ bool camera::init_mmap(int fd, std::vector<void*>& buffers, std::vector<size_t>&
         buf.index = i;
 
         if (ioctl(fd, VIDIOC_QUERYBUF, &buf) == -1) {
-            std::cerr << "Query buffer failed." << std::endl;
+            std::cerr << "[CAMERA] VIDIOC_QUERYBUF failed for buf " << i << std::endl;
             return false;
         }
 
         buffers[i] = mmap(NULL, buf.length, PROT_READ | PROT_WRITE, MAP_SHARED, fd, buf.m.offset);
         if (buffers[i] == MAP_FAILED) {
-            std::cerr << "map buffer failed." << std::endl;
+            std::cerr << "[CAMERA] mmap failed for buf " << i << std::endl;
             return false;
         }
         buffer_sizes[i] = buf.length;
     }
+    std::cout << "[CAMERA] V4L2 buffers allocated: " << req.count << std::endl;
     return true;
 }
 
@@ -215,34 +250,50 @@ bool camera::start_capture(int fd) {
         buf.memory = V4L2_MEMORY_MMAP;
         buf.index = i;
         if (ioctl(fd, VIDIOC_QBUF, &buf) == -1) {
-            std::cerr << "Queue buffer failed." << std::endl;
+            std::cerr << "[CAMERA] VIDIOC_QBUF failed for buf " << i << std::endl;
             return false;
         }
     }
     v4l2_buf_type type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
     if (ioctl(fd, VIDIOC_STREAMON, &type) == -1) {
-        std::cerr << "capture failed." << std::endl;
+        std::cerr << "[CAMERA] VIDIOC_STREAMON failed: " << strerror(errno) << std::endl;
         return false;
     }
+    std::cout << "[CAMERA] Stream ON" << std::endl;
     return true;
 }
 
 bool camera::read_frame(std::vector<void*>& buffers, std::vector<size_t>& buffer_sizes, void*& out_data, size_t& out_size) {
+    fd_set fds;
+    FD_ZERO(&fds);
+    FD_SET(m_fd, &fds);
+    timeval tv = {0, 200000};
+    int ready = select(m_fd + 1, &fds, nullptr, nullptr, &tv);
+    if (ready < 0) {
+        if (errno != EINTR) {
+            std::cerr << "[READING-LOOP] select failed: " << strerror(errno) << std::endl;
+        }
+        return false;
+    }
+    if (ready == 0) {
+        return false;
+    }
+
     v4l2_buffer buf = {};
     buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
     buf.memory = V4L2_MEMORY_MMAP;
     if (ioctl(m_fd, VIDIOC_DQBUF, &buf) == -1) {
         static int err_count = 0;
         if (err_count++ % 60 == 0) {
-            std::cerr << "Dequeue buffer failed. fd=" << m_fd << " errno=" << errno << " (" << strerror(errno) << ")" << std::endl;
+            std::cerr << "[READING-LOOP] VIDIOC_DQBUF failed: " << strerror(errno) << std::endl;
         }
-        usleep(10000); // 10ms sleep to avoid 100% CPU on continuous failure
+        usleep(10000);
         return false;
     }
     out_data = buffers[buf.index];
     out_size = buf.bytesused;
     if (ioctl(m_fd, VIDIOC_QBUF, &buf) == -1) {
-        std::cerr << "Failed to requeue the buffer." << std::endl;
+        std::cerr << "[READING-LOOP] VIDIOC_QBUF failed: " << strerror(errno) << std::endl;
         return false;
     }
 
@@ -305,6 +356,8 @@ void camera::reading_loop(int fd) {
             }
             memcpy(m_yuv_data.data(), nv12_data.data(), nv12_data.size());
             m_frame_eof = frame_eof;
+            m_mjpeg_data.assign(static_cast<const uint8_t*>(mjpeg_data),
+                                static_cast<const uint8_t*>(mjpeg_data) + mjpeg_size);
         }
         update_shared_frame(m_type_vision, frame_sof, frame_eof);
 
@@ -348,8 +401,8 @@ void camera::send_yuv(uint32_t frame_id, VisionIpcServer &vipc_server, PubMaster
         const bool dashcam_source = use_wide_cam
           ? (m_type_vision == VISION_STREAM_WIDE_ROAD)
           : (m_type_vision == VISION_STREAM_ROAD);
-        if (dashcam != nullptr && dashcam_source) {
-          dashcam->write_frame(m_yuv_data.data(), timestamp_sof, timestamp_eof, overlay);
+        if (dashcam != nullptr && dashcam_source && !m_mjpeg_data.empty()) {
+          dashcam->write_frame(m_mjpeg_data.data(), m_mjpeg_data.size(), timestamp_sof, overlay);
         }
         count_err = 0;
     } else {
@@ -630,13 +683,22 @@ void camera::saving_loop() {
 
 // close camera
 void camera::close_camera() {
+    if (m_fd < 0) return;
+
     v4l2_buf_type type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-    ioctl(m_fd, VIDIOC_STREAMOFF, &type);
+    if (ioctl(m_fd, VIDIOC_STREAMOFF, &type) == -1) {
+        std::cerr << "[CAMERA] VIDIOC_STREAMOFF failed: " << strerror(errno) << std::endl;
+    } else {
+        std::cout << "[CAMERA] Stream OFF" << std::endl;
+    }
     for (size_t i = 0; i < m_buffers.size(); ++i) {
         munmap(m_buffers[i], m_buffer_sizes[i]);
     }
+    m_buffers.clear();
+    m_buffer_sizes.clear();
 
     close(m_fd);
+    m_fd = -1;
 }
 
 bool camera::init_cam() {

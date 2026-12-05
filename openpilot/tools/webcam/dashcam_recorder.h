@@ -38,14 +38,13 @@ public:
   bool init(int width, int height, int fps, double max_storage_gb = 16.0);
   void close();
 
-  void write_frame(const uint8_t* nv12, uint64_t timestamp_sof,
-                   uint64_t timestamp_eof, const DashcamOverlayInfo& info);
+  void write_frame(const uint8_t* mjpeg, size_t mjpeg_size,
+                   uint64_t timestamp, const DashcamOverlayInfo& info);
 
 private:
   struct FrameData {
-    std::vector<uint8_t> nv12;
-    uint64_t timestamp_sof = 0;
-    uint64_t timestamp_eof = 0;
+    std::vector<uint8_t> mjpeg;
+    uint64_t timestamp = 0;
     DashcamOverlayInfo info;
   };
 
@@ -70,6 +69,12 @@ private:
   void* stream = nullptr;
   void* pkt = nullptr;
   void* frame = nullptr;
+
+  void* decode_ctx = nullptr;
+  void* decode_pkt = nullptr;
+  void* decode_frame = nullptr;
+  void* overlay_frame = nullptr;
+
   std::string current_file;
   int64_t frame_count = 0;
   int64_t segment_frames = 0;
@@ -83,11 +88,13 @@ private:
 
   void record_thread_func();
   void process_frame(const FrameData& frame);
+  bool init_decoder();
   bool init_encoder();
   bool open_new_segment(uint64_t timestamp);
   void close_current_segment(bool final);
   std::string generate_filename(uint64_t timestamp) const;
   void cleanup_old_files();
+  void remove_empty_dirs();
 
   void overlay_timestamp(AVFrame* avframe, uint64_t timestamp);
   void overlay_vehicle_state(AVFrame* avframe, const DashcamOverlayInfo& info);
