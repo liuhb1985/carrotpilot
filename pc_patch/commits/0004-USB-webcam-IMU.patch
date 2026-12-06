@@ -1,0 +1,1743 @@
+From 789b8d14e1fcde0ea109c4c3bc178bc88d2e14ba Mon Sep 17 00:00:00 2001
+From: liuhb1985 <liuhb1985@163.com>
+Date: Thu, 3 Dec 2026 23:11:51 +0800
+Subject: [PATCH 04/12] =?UTF-8?q?=E7=A7=BB=E6=A4=8D=20USB=20webcam=20?=
+ =?UTF-8?q?=E9=87=87=E9=9B=86=E5=B9=B6=E8=A1=A5=E9=BD=90=E8=83=9C=E8=BE=BE?=
+ =?UTF-8?q?=E6=A8=AA=E5=90=91=E4=B8=8E=20IMU=20=E7=A8=B3=E5=AE=9A=E6=80=A7?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+加入 Python/C++ webcam 实现与互斥启动；SConstruct 接入 webcam；固定 2019-20 胜达车型并支持 latActive 绿色仪表图标；CH347 IMU 增加 MAX_STALE_FRAMES=8 与日志节流。
+---
+ SConstruct                                    |   2 +-
+ launch_pc.sh                                  |  15 +-
+ .../opendbc/car/hyundai/carcontroller.py      |  10 +-
+ openpilot/system/manager/process_config.py    |   6 +-
+ openpilot/system/sensord/ch347t.cc            |  31 +-
+ openpilot/tools/webcam/SConscript             |   9 +
+ openpilot/tools/webcam/__init__.py            |   0
+ openpilot/tools/webcam/camera.cc              | 753 ++++++++++++++++++
+ openpilot/tools/webcam/camera.h               | 144 ++++
+ openpilot/tools/webcam/camera.py              | 209 +++++
+ openpilot/tools/webcam/camerad.cc             | 218 +++++
+ openpilot/tools/webcam/camerad.h              |  21 +
+ openpilot/tools/webcam/camerad.py             | 123 +++
+ openpilot/tools/webcam/main.cc                |  17 +
+ 14 files changed, 1541 insertions(+), 17 deletions(-)
+ create mode 100644 openpilot/tools/webcam/SConscript
+ create mode 100644 openpilot/tools/webcam/__init__.py
+ create mode 100644 openpilot/tools/webcam/camera.cc
+ create mode 100644 openpilot/tools/webcam/camera.h
+ create mode 100644 openpilot/tools/webcam/camera.py
+ create mode 100644 openpilot/tools/webcam/camerad.cc
+ create mode 100644 openpilot/tools/webcam/camerad.h
+ create mode 100644 openpilot/tools/webcam/camerad.py
+ create mode 100644 openpilot/tools/webcam/main.cc
+
+diff --git a/SConstruct b/SConstruct
+index 4692276..d5fe720 100644
+--- a/SConstruct
++++ b/SConstruct
+@@ -75,7 +75,7 @@ if not ffmpeg_shared:
+ allowed_system_libs = {
+   "EGL", "GLESv2", "GL",
+   "Qt5Charts", "Qt5Core", "Qt5Gui", "Qt5Widgets",
+-  "dl", "drm", "gbm",  "m", "pthread",
++  "dl", "drm", "gbm",  "m", "pthread", "turbojpeg",
+ }
+ 
+ def _resolve_lib(env, name):
+diff --git a/launch_pc.sh b/launch_pc.sh
+index 7e07b20..a143771 100755
+--- a/launch_pc.sh
++++ b/launch_pc.sh
+@@ -20,7 +20,7 @@ cd "$PILOT_ROOT" || exit 1
+ export PILOT_ROOT
+ 
+ # 固定车型 + 跳过 panda 固件查询
+-export FINGERPRINT="HONDA_ACCORD"
++export FINGERPRINT="HYUNDAI_SANTA_FE"
+ export SKIP_FW_QUERY="1"
+ 
+ # 本 checkout 独立的参数目录（想共用一套数据就删掉这行）
+@@ -87,8 +87,17 @@ echo "[launch] sensord_ch347 binary: $SENSORD_CH347_BIN"
+ 
+ # 盲区电子后视镜：需先编译 camera/cam_blindspot（scons camera/cam_blindspot），
+ # 摄像头路径见 camera/camera.json；进程由 manager 默认拉起，无需额外环境变量。
+-# 传绝对路径（by-id）让 camerad 直接打开，USE_CAMPATH=0 表示不按 by-path 名称拼接。
+-BIG=1 USE_USBCAM=1 USE_CAMPATH=0 \
++# 传绝对路径（by-id）让 camerad 直接打开；USE_CAMPATH 留空，避免数字索引被当成 by-path 名称。
++# 默认走 C++ usbcamerad；外部指定 USE_WEBCAM=1 时改走 Python webcamerad，两者互斥。
++if [ -n "${USE_WEBCAM:-}" ]; then
++  unset USE_USBCAM
++  export USE_WEBCAM=1
++else
++  unset USE_WEBCAM
++  export USE_USBCAM=1
++fi
++
++BIG=1 USE_CAMPATH= \
+   ROAD_CAM="$ROAD_PATH" \
+   WIDE_CAM="$WIDE_PATH" \
+   exec python3 openpilot/system/manager/manager.py
+diff --git a/opendbc_repo/opendbc/car/hyundai/carcontroller.py b/opendbc_repo/opendbc/car/hyundai/carcontroller.py
+index 8c9593b..66d7001 100644
+--- a/opendbc_repo/opendbc/car/hyundai/carcontroller.py
++++ b/opendbc_repo/opendbc/car/hyundai/carcontroller.py
+@@ -615,10 +615,14 @@ class CarController(CarControllerBase):
+         else:
+           can_sends.extend(self.create_button_messages(CC, CS, use_clu11=False))
+     else:
++      # 胜达四变体：横向激活时点亮仪表绿色图标（LKAS11 绿车+车道、LFAHDA_MFC 绿方向盘）
++      santa_fe = self.CP.carFingerprint in (CAR.HYUNDAI_SANTA_FE, CAR.HYUNDAI_SANTA_FE_2022,
++                                           CAR.HYUNDAI_SANTA_FE_HEV_2022, CAR.HYUNDAI_SANTA_FE_PHEV_2022)
+       if CS.lkas11 is not None:
+         if self.lkas11_active:
++          lkas_icon_enabled = CC.enabled or (CC.latActive and santa_fe)
+           can_sends.append(hyundaican.create_lkas11(self.packer, self.frame, self.CP, apply_torque, apply_steer_req,
+-                                                    torque_fault, CS.lkas11, sys_warning, sys_state, CC.enabled,
++                                                    torque_fault, CS.lkas11, sys_warning, sys_state, lkas_icon_enabled,
+                                                     hud_control.leftLaneVisible, hud_control.rightLaneVisible,
+                                                     left_lane_warning, right_lane_warning, self.is_ldws_car,
+                                                     dm_alert=hud_control.driverMonitoringAlert))
+@@ -646,8 +650,8 @@ class CarController(CarControllerBase):
+                                                 CC.cruiseControl.override, use_fca, self.CP, CS, self.soft_hold_mode))
+ 
+ 
+-      # 20 Hz LFA MFA message
+-      if self.frame % 5 == 0 and self.CP.flags & HyundaiFlags.SEND_LFA.value:
++      # 20 Hz LFA MFA message（胜达强制发送，LFA_Icon_State 随 CC.latActive 变绿）
++      if self.frame % 5 == 0 and (self.CP.flags & HyundaiFlags.SEND_LFA.value or santa_fe):
+         can_sends.append(hyundaican.create_lfahda_mfc(self.packer, CC, self.blinking_signal))
+ 
+       # 5 Hz ACC options
+diff --git a/openpilot/system/manager/process_config.py b/openpilot/system/manager/process_config.py
+index 2dde3a8..6b5946f 100644
+--- a/openpilot/system/manager/process_config.py
++++ b/openpilot/system/manager/process_config.py
+@@ -127,9 +127,9 @@ procs = [
+   PythonProcess("logmessaged", "openpilot.system.logmessaged", always_run),
+ 
+   NativeProcess("camerad", "openpilot/system/camerad", ["./camerad"], driverview, enabled=not WEBCAM and not USBCAM),
+-  PythonProcess("webcamerad", "openpilot.tools.webcam.camerad", driverview, enabled=WEBCAM),
+-  # C++ 版 webcam camerad（带行车记录仪），USE_USBCAM=1 时启用
+-  NativeProcess("usbcamerad", "openpilot/tools/webcam", ["./camerad"], driverview, enabled=USBCAM),
++  PythonProcess("webcamerad", "openpilot.tools.webcam.camerad", driverview, enabled=WEBCAM and not USBCAM),
++  # C++ 版 webcam camerad（带行车记录仪），USE_USBCAM=1 时启用；与 Python 路径互斥
++  NativeProcess("usbcamerad", "openpilot/tools/webcam", ["./camerad"], driverview, enabled=USBCAM and not WEBCAM),
+   # USB 盲区摄像头采集 + YOLO 检测 + VisionIPC 推流（电子后视镜）
+   NativeProcess("cam_blindspot", "camera", ["./cam_blindspot"], always_run, enabled=PC),
+   PythonProcess("proclogd", "openpilot.system.proclogd", only_onroad, enabled=platform.system() != "Darwin"),
+diff --git a/openpilot/system/sensord/ch347t.cc b/openpilot/system/sensord/ch347t.cc
+index f0bc828..39e4623 100644
+--- a/openpilot/system/sensord/ch347t.cc
++++ b/openpilot/system/sensord/ch347t.cc
+@@ -76,6 +76,7 @@ static constexpr int DEFAULT_I2C_BUS = 19;
+ 
+ static constexpr int REINIT_ERROR_THRESHOLD = 4;
+ static constexpr int MAX_REINIT_ATTEMPTS = 2;
++static constexpr int MAX_STALE_FRAMES = 8;
+ static constexpr int CH347_WAIT_SECONDS = 50;
+ static constexpr int CH347_RECHECK_INTERVAL_MS = 2000;
+ static constexpr int YAW_SAMPLE_TARGET = 150;
+@@ -974,9 +975,11 @@ static void sensor_read_loop(
+   int temp_ticks = 0;
+   int consecutive_errors = 0;
+   int reinit_attempts = 0;
++  int stale_frames = 0;
+   bool send_stale = false;
+   bool fresh_temperature = false;
+   uint64_t last_log_t = 0;
++  uint64_t last_stale_log_t = 0;
+   float last_printed_acc[3] = {0};
+   float last_printed_gyro[3] = {0};
+ 
+@@ -1016,6 +1019,9 @@ static void sensor_read_loop(
+       // 一次性读取 12 字节连续寄存器（0x22 OUTX_L_G 到 0x2D OUTZ_H_XL）
+       auto b = sensor.read_block(0x22, 12);
+       if (b.size() >= 12) {
++        // 真正的新帧到达后清零 stale 历史，reinit 成功本身不算恢复。
++        stale_frames = 0;
++
+         // 陀螺仪 (0x22 - 0x27)
+         int16_t gx = static_cast<int16_t>(
+             static_cast<uint16_t>(b[0]) |
+@@ -1087,13 +1093,24 @@ static void sensor_read_loop(
+       ++consecutive_errors;
+ 
+       if (cache.have_acc || cache.have_gyro) {
+-        send_stale = true;
+-        cloudlog_e(WARNING, "system/sensord/ch347t.cc", 0,
+-                   "sensor_read_loop",
+-                   "%s: I2C error, sending stale data (%d/%d)",
+-                   backend_name.c_str(),
+-                   consecutive_errors,
+-                   REINIT_ERROR_THRESHOLD);
++        const bool stale_limit_reached = stale_frames >= MAX_STALE_FRAMES;
++        if (!stale_limit_reached) {
++          ++stale_frames;
++          send_stale = true;
++        }
++
++        uint64_t stale_log_t = nanos_since_boot();
++        if (stale_log_t - last_stale_log_t > 1e9) {
++          cloudlog_e(WARNING, "system/sensord/ch347t.cc", 0,
++                     "sensor_read_loop",
++                     "%s: I2C error, stale %d/%d (errors %d)%s",
++                     backend_name.c_str(),
++                     stale_frames,
++                     MAX_STALE_FRAMES,
++                     consecutive_errors,
++                     stale_limit_reached ? ", publishing suppressed" : "");
++          last_stale_log_t = stale_log_t;
++        }
+       }
+ 
+       if (consecutive_errors >= REINIT_ERROR_THRESHOLD) {
+diff --git a/openpilot/tools/webcam/SConscript b/openpilot/tools/webcam/SConscript
+new file mode 100644
+index 0000000..fdd59ee
+--- /dev/null
++++ b/openpilot/tools/webcam/SConscript
+@@ -0,0 +1,9 @@
++Import('env', 'arch', 'messaging', 'common', 'visionipc')
++
++# Current VisionIpcServer has no OpenCL constructor; use the plain CPU-buffer API.
++libs = [common, messaging, visionipc, "turbojpeg", "avformat", "avcodec", "avutil"]
++#sudo apt install -y libturbojpeg0-dev
++
++if arch == "x86_64":
++  camera_obj = env.Object([ 'camera.cc', 'camerad.cc'])
++  env.Program('camerad', ['main.cc', camera_obj], LIBS=libs)
+diff --git a/openpilot/tools/webcam/__init__.py b/openpilot/tools/webcam/__init__.py
+new file mode 100644
+index 0000000..e69de29
+diff --git a/openpilot/tools/webcam/camera.cc b/openpilot/tools/webcam/camera.cc
+new file mode 100644
+index 0000000..05326e5
+--- /dev/null
++++ b/openpilot/tools/webcam/camera.cc
+@@ -0,0 +1,753 @@
++#include "camera.h"
++
++extern "C" {
++#include <libavcodec/avcodec.h>
++#include <libavformat/avformat.h>
++#include <libavutil/imgutils.h>
++#include <libavutil/opt.h>
++}
++
++#include <libavutil/dict.h>
++#include <immintrin.h>
++
++#define COUNT_VIDEOS (60*7)
++
++
++// decode_jpeg output NV12
++bool decode_jpeg(const void* mjpeg_data, size_t mjpeg_size, std::vector<uint8_t>& yuv, std::vector<uint8_t>& nv12, int& width, int& height, tjhandle handle) {
++    if (!handle) {
++        std::cerr << "Invalid JPEG handle" << std::endl;
++        return false;
++    }
++
++    int jpegSubsamp = 0;
++    if (tjDecompressHeader2(handle, (unsigned char*)mjpeg_data, mjpeg_size, &width, &height, &jpegSubsamp) < 0) {
++        std::cerr << "Failed to read JPEG header: " << tjGetErrorStr2(handle) << std::endl;
++        return false;
++    }
++
++    if (width <= 0 || height <= 0) {
++        std::cerr << "Invalid JPEG dimensions: " << width << "x" << height << std::endl;
++        return false;
++    }
++
++    if (!handle || !mjpeg_data || mjpeg_size == 0) {
++        std::cerr << "Failed to mjpeg_data JPEG error" << std::endl;
++        return false;
++    }
++
++    int y_size = width * height;
++    if (jpegSubsamp == TJSAMP_422) {
++        // printf("TJSAMP_422 \n");
++         // 计算大小
++        int uv_size = (jpegSubsamp == TJSAMP_422) ? (width / 2) * height : (width / 2) * (height / 2);
++
++        // 分配缓冲区
++        unsigned char *yuv422 = yuv.data(); // YUV422 平面
++        unsigned char *nv = nv12.data();     // NV12 缓冲区
++        uint8_t *y_ptr = nv;
++        uint8_t *uv_ptr = nv + y_size;
++        uint8_t *u_plane = yuv422 + y_size;
++        uint8_t *v_plane = u_plane + uv_size;
++
++        // 解码 JPEG 到 YUV422 平面
++        unsigned char *planes[3] = { yuv422, u_plane, v_plane };
++        int strides[3] = { width, width / 2, width / 2 };
++        if (tjDecompressToYUVPlanes(handle, (unsigned char*)mjpeg_data, mjpeg_size, planes, width, strides, height, 0) != 0) {
++            printf("Error decoding JPEG to YUV planes: %s\n", tjGetErrorStr2(handle));
++            return false;
++        }
++
++        // 复制 Y 平面
++        memcpy(y_ptr, yuv422, y_size);
++
++        // 转换 U 和 V 到 NV12 UV 平面（4:2:2 到 4:2:0）
++        int nv12_uv_size = (width / 2) * (height / 2);
++        for (int i = 0; i < nv12_uv_size - 15; i += 16) {
++            int src_idx = (i / (width / 2)) * 2 * (width / 2) + (i % (width / 2)); // 取偶数行
++            __m128i u = _mm_loadu_si128((__m128i*)(u_plane + src_idx));
++            __m128i v = _mm_loadu_si128((__m128i*)(v_plane + src_idx));
++            __m128i uv_lo = _mm_unpacklo_epi8(u, v);
++            __m128i uv_hi = _mm_unpackhi_epi8(u, v);
++            _mm_storeu_si128((__m128i*)(uv_ptr + 2 * i), uv_lo);
++            _mm_storeu_si128((__m128i*)(uv_ptr + 2 * i + 16), uv_hi);
++        }
++        // 处理剩余像素
++        for (int i = (nv12_uv_size / 16) * 16; i < nv12_uv_size; i++) {
++            int src_idx = (i / (width / 2)) * 2 * (width / 2) + (i % (width / 2));
++            uv_ptr[2 * i] = u_plane[src_idx];
++            uv_ptr[2 * i + 1] = v_plane[src_idx];
++        }
++    } else {
++        printf("tjDecompressToYUV2 \n");
++        // 直接解码到 YUV420P（接近 NV12）
++        if (tjDecompressToYUV2(handle, (unsigned char*)mjpeg_data, mjpeg_size, yuv.data(), width, 1, height, TJFLAG_ACCURATEDCT ) < 0) {//TJFLAG_FASTDCT| TJFLAG_FASTUPSAMPLE
++            std::cerr << "Failed to decompress JPEG: " << tjGetErrorStr2(handle) << std::endl;
++            nv12.resize(0);
++            return false;
++        }
++
++        if (nv12.size() == 0) {
++            int uv_size = width * height / 2;
++            std::cerr << "start alloc " << y_size + uv_size << std::endl;
++            nv12.resize(y_size + uv_size);
++        }
++
++        const uint8_t* u_ptr = yuv.data() + y_size;
++        const uint8_t* v_ptr = u_ptr + (y_size / 4);
++        uint8_t* uv_ptr = nv12.data() + y_size;
++
++         memcpy(nv12.data(), yuv.data(), y_size);
++        int uv_size = y_size / 4;
++
++         for (int i = 0; i < uv_size; i += 16) {
++             __m128i u = _mm_loadu_si128((__m128i*)(u_ptr + i)); // 加载 16 个 U
++             __m128i v = _mm_loadu_si128((__m128i*)(v_ptr + i)); // 加载 16 个 V
++             __m128i uv_lo = _mm_unpacklo_epi8(u, v);  // [U0,V0,...,U7,V7]
++             __m128i uv_hi = _mm_unpackhi_epi8(u, v);  // [U8,V8,...,U15,V15]
++             _mm_storeu_si128((__m128i*)(uv_ptr + 2 * i), uv_lo);
++             _mm_storeu_si128((__m128i*)(uv_ptr + 2 * i + 16), uv_hi);
++         }
++
++        for (size_t i = (uv_size / 16) * 16; i < uv_size; ++i) {
++            uv_ptr[2 * i] = u_ptr[i];
++            uv_ptr[2 * i + 1] = v_ptr[i];
++        }
++    }
++
++    return true;
++}
++
++camera::camera(const char* device, const char* type, int width, int height, int fps, const std::string& output_prefix)
++      : m_device(device), m_type(type), m_width(width), m_height(height),
++      m_fps(fps), m_output_prefix(output_prefix),m_pm(NULL),
++      m_current_exposure(0) {
++
++    if (m_type == "roadCameraState") {
++        m_pm = new PubMaster({"roadCameraState"});
++        m_type_vision = VISION_STREAM_ROAD;
++    } else if (m_type == "driverCameraState") {
++        m_pm = new PubMaster({"driverCameraState"});
++        m_type_vision = VISION_STREAM_DRIVER;
++    } else {
++        m_pm = new PubMaster({"wideRoadCameraState"});
++        m_type_vision = VISION_STREAM_WIDE_ROAD;
++    }
++}
++
++camera::~camera() {
++    if (m_pm) {
++        delete m_pm;
++        m_pm = nullptr;
++    }
++}
++
++// open camera
++int camera::open_camera(const char* device) {
++    m_fd = open(device, O_RDWR);
++
++    if (m_fd == -1) {
++        std::cerr << "Failed to open device: " << device << " (errno=" << errno << ": " << strerror(errno) << ")" << std::endl;
++        return -1;
++    }
++
++    return m_fd;
++}
++
++// set camera format
++bool camera::set_camera_format(int fd, int width, int height, uint32_t pixel_format) {
++    v4l2_format format = {};
++    format.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
++    format.fmt.pix.width = width;
++    format.fmt.pix.height = height;
++    format.fmt.pix.pixelformat = pixel_format;
++    format.fmt.pix.field = V4L2_FIELD_ANY;
++
++    if (ioctl(fd, VIDIOC_S_FMT, &format) == -1) {
++        std::cerr << "Failed to set format to " << width << "x" << height << " MJPEG (errno=" << errno << ": " << strerror(errno) << ")" << std::endl;
++        return false;
++    }
++    if (format.fmt.pix.pixelformat != pixel_format) {
++        std::cerr << "The camera does not support the requested format (MJPEG)." << std::endl;
++        return false;
++    }
++    return true;
++}
++
++// set fps
++bool camera::set_frame_rate(int fd, int fps) {
++    v4l2_streamparm parm = {};
++    parm.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
++    if (ioctl(fd, VIDIOC_G_PARM, &parm) == -1) {
++        std::cerr << "Failed to get param" << std::endl;
++        return false;
++    }
++    if (!(parm.parm.capture.capability & V4L2_CAP_TIMEPERFRAME)) {
++        std::cerr << "Failed to set fps" << std::endl;
++        return false;
++    }
++    parm.parm.capture.timeperframe.numerator = 1;
++    parm.parm.capture.timeperframe.denominator = fps;
++    if (ioctl(fd, VIDIOC_S_PARM, &parm) == -1) {
++        std::cerr << "Failed to set fps as " << fps << " FPS" << std::endl;
++        return false;
++    }
++    if (ioctl(fd, VIDIOC_G_PARM, &parm) != -1) {
++        int set_fps = parm.parm.capture.timeperframe.denominator / parm.parm.capture.timeperframe.numerator;
++        std::cout << "current " << set_fps << " FPS" << std::endl;
++    }
++
++    return true;
++}
++
++bool camera::set_exposure(int fd, int value) {
++    v4l2_control ctrl = {};
++    ctrl.id = V4L2_EXPOSURE_AUTO;
++    ctrl.value = V4L2_EXPOSURE_MANUAL;
++    if (ioctl(fd, VIDIOC_S_CTRL, &ctrl) == -1) {
++        std::cerr << "Failed to set exposure" << std::endl;
++//        return false;
++    }
++
++    ctrl.id = V4L2_CID_EXPOSURE_ABSOLUTE;
++    ctrl.value = value;
++    if (ioctl(fd, VIDIOC_S_CTRL, &ctrl) == -1){
++        std::cerr << "Failed to set exposure time" << std::endl;
++        return false;
++    }
++
++    ctrl.id = V4L2_CID_GAIN;
++    ctrl.value = 64;
++    if (ioctl(fd, VIDIOC_S_CTRL, &ctrl) == -1){
++        std::cerr << "Failed to set gain" << std::endl;
++        return false;
++    }
++
++    return true;
++}
++
++// init buffer
++bool camera::init_buffer(int fd) {
++    if (!init_mmap(fd, m_buffers, m_buffer_sizes)) {
++        close(fd);
++        return false;
++    }
++    return true;
++}
++
++// init mmap
++bool camera::init_mmap(int fd, std::vector<void*>& buffers, std::vector<size_t>& buffer_sizes) {
++    v4l2_requestbuffers req = {};
++    req.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
++    req.memory = V4L2_MEMORY_MMAP;
++    req.count = 4;
++
++    if (ioctl(fd, VIDIOC_REQBUFS, &req) == -1) {
++        std::cerr << "Failed to request buff" << std::endl;
++        return false;
++    }
++
++    buffers.resize(req.count);
++    buffer_sizes.resize(req.count);
++
++    for (size_t i = 0; i < req.count; ++i) {
++        v4l2_buffer buf = {};
++        buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
++        buf.memory = V4L2_MEMORY_MMAP;
++        buf.index = i;
++
++        if (ioctl(fd, VIDIOC_QUERYBUF, &buf) == -1) {
++            std::cerr << "Query buffer failed." << std::endl;
++            return false;
++        }
++
++        buffers[i] = mmap(NULL, buf.length, PROT_READ | PROT_WRITE, MAP_SHARED, fd, buf.m.offset);
++        if (buffers[i] == MAP_FAILED) {
++            std::cerr << "map buffer failed." << std::endl;
++            return false;
++        }
++        buffer_sizes[i] = buf.length;
++    }
++    return true;
++}
++
++// start capture
++bool camera::start_capture(int fd) {
++    for (size_t i = 0; i < 4; ++i) {
++        v4l2_buffer buf = {};
++        buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
++        buf.memory = V4L2_MEMORY_MMAP;
++        buf.index = i;
++        if (ioctl(fd, VIDIOC_QBUF, &buf) == -1) {
++            std::cerr << "Queue buffer failed." << std::endl;
++            return false;
++        }
++    }
++    v4l2_buf_type type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
++    if (ioctl(fd, VIDIOC_STREAMON, &type) == -1) {
++        std::cerr << "capture failed." << std::endl;
++        return false;
++    }
++    return true;
++}
++
++bool camera::read_frame(std::vector<void*>& buffers, std::vector<size_t>& buffer_sizes, void*& out_data, size_t& out_size) {
++    v4l2_buffer buf = {};
++    buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
++    buf.memory = V4L2_MEMORY_MMAP;
++    if (ioctl(m_fd, VIDIOC_DQBUF, &buf) == -1) {
++        static int err_count = 0;
++        if (err_count++ % 60 == 0) {
++            std::cerr << "Dequeue buffer failed. fd=" << m_fd << " errno=" << errno << " (" << strerror(errno) << ")" << std::endl;
++        }
++        usleep(10000); // 10ms sleep to avoid 100% CPU on continuous failure
++        return false;
++    }
++    out_data = buffers[buf.index];
++    out_size = buf.bytesused;
++    if (ioctl(m_fd, VIDIOC_QBUF, &buf) == -1) {
++        std::cerr << "Failed to requeue the buffer." << std::endl;
++        return false;
++    }
++
++    return true;
++}
++
++// reading loop from camera
++void camera::reading_loop(int fd) {
++    auto start = nanos_since_boot();
++    // int count = 0;
++    int count_empty = 0;
++    m_jpeg_handle = tjInitDecompress();
++    m_yuv_data.resize(m_width*m_height + m_width*m_height/2);
++
++    std::vector<uint8_t> yuv420_data;
++    std::vector<uint8_t> nv12_data;
++    yuv420_data.resize(m_width*m_height + m_width*m_height);
++    nv12_data.resize(m_width*m_height + m_width*m_height/2);
++
++    while (!m_do_exit) {
++        void* mjpeg_data = nullptr;
++        size_t mjpeg_size = 0;
++
++        if (!read_frame(m_buffers, m_buffer_sizes, mjpeg_data, mjpeg_size)) {
++            continue;
++        }
++
++        auto frame_sof = nanos_since_boot();
++        int yuv_width, yuv_height;
++
++        if (!decode_jpeg(mjpeg_data, mjpeg_size, yuv420_data, nv12_data, yuv_width, yuv_height, m_jpeg_handle)) {
++            std::cerr << "decode jpeg failed." << std::endl;
++            count_empty++;
++            printf("%s count empty=%d mjpeg_size=%ld \n", m_type.c_str(), count_empty, mjpeg_size);
++            if (count_empty > 30) {
++                exit(-2);
++            }
++
++            continue;
++        }
++        count_empty = 0;
++
++        // update m_yuv_data
++        {
++            std::lock_guard<std::mutex> lk(m_mutex);
++            m_frame_sof = frame_sof;
++            if (nv12_data.size() != m_yuv_data.size())
++            {
++                std::cerr << "m_yuv_data.resize. " << std::endl;
++                m_yuv_data.resize(nv12_data.size());
++            }
++
++            memcpy(m_yuv_data.data(), nv12_data.data(), nv12_data.size());
++
++            m_frame_eof = nanos_since_boot();
++        }
++
++        // count ++;
++        auto tm = nanos_since_boot() - start;
++        if (tm/(1000*1000) >= 1000) {
++            // printf("%s fps = %d\n", m_type.c_str(), count);
++            // count = 0;
++            start = nanos_since_boot();
++        }
++
++        if (m_output_prefix != "") {
++            std::vector<uint8_t> mjpeg_data_copy(mjpeg_size);
++            memcpy(mjpeg_data_copy.data(), mjpeg_data, mjpeg_size);
++            m_frame_queue.push(std::move(mjpeg_data_copy));
++        }
++
++        usleep(100);
++    }
++}
++
++// Send yuv
++void camera::send_yuv(uint32_t frame_id, VisionIpcServer &vipc_server) {
++  auto cur_yuv_buf = vipc_server.get_buffer(m_type_vision);
++  cur_yuv_buf->set_frame_id(frame_id);
++
++  {
++    static int count_err = 0;
++    std::lock_guard<std::mutex> lk(m_mutex);
++    if (!m_yuv_data.empty()) {
++        memcpy(cur_yuv_buf->addr, m_yuv_data.data(), m_yuv_data.size());
++        count_err = 0;
++    } else {
++        std::cerr << "Error: send_yuv, m_yuv_data.empty() " << m_type << std::endl;
++        count_err++;
++        if (count_err > 30)
++          exit(-2);
++        return;
++    }
++  }
++
++  auto timestamp_sof = (uint64_t)(frame_id*0.05*1000000000);//m_frame_sof;//
++  VisionIpcBufExtra extra = {frame_id, timestamp_sof, timestamp_sof};//m_frame_eof
++  vipc_server.send(cur_yuv_buf, &extra, false);
++
++  MessageBuilder msg;
++  if (VISION_STREAM_ROAD == m_type_vision) {
++    auto cam_s = msg.initEvent().initRoadCameraState();
++    cam_s.setFrameId(frame_id);
++    std::vector<float> data = {1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
++    cam_s.setTransform(kj::ArrayPtr<const float>(data.data(), data.size()));
++  } else if (VISION_STREAM_WIDE_ROAD == m_type_vision) {
++    auto cam_s = msg.initEvent().initWideRoadCameraState();
++    cam_s.setFrameId(frame_id);
++    std::vector<float> data = {1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
++    cam_s.setTransform(kj::ArrayPtr<const float>(data.data(), data.size()));
++  }else {
++    auto cam_s = msg.initEvent().initDriverCameraState();
++    cam_s.setFrameId(frame_id);
++    std::vector<float> data = {1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
++    cam_s.setTransform(kj::ArrayPtr<const float>(data.data(), data.size()));
++  }
++
++  assert(m_pm != NULL);
++  m_pm->send(m_type.c_str(), msg);
++}
++
++void camera::saving_loop() {
++    if (m_output_prefix == "") {
++        return;
++    }
++
++    auto last_switch_time = std::chrono::steady_clock::now();
++    int frame_count = 0;
++
++    AVFormatContext* fmt_ctx = nullptr;
++    AVPacket* pkt = nullptr;
++    AVStream* stream = nullptr;
++    AVCodecContext* codec_ctx = nullptr;
++
++    // Initialize FFmpeg
++    auto init_ffmpeg = [&](const std::string& filename) {
++        // Clean up existing context
++        if (fmt_ctx) {
++            av_write_trailer(fmt_ctx);
++            avio_closep(&fmt_ctx->pb);
++            avformat_free_context(fmt_ctx);
++            fmt_ctx = nullptr;
++        }
++        if (codec_ctx) {
++            avcodec_free_context(&codec_ctx);
++        }
++
++        // Create output format context (using MP4 container)
++        if (avformat_alloc_output_context2(&fmt_ctx, nullptr, "mp4", filename.c_str()) < 0) {
++            std::cerr << "Failed to create " << filename << " file" << std::endl;
++            return false;
++        }
++
++        // Find MJPEG encoder
++        const AVCodec* codec = avcodec_find_encoder(AV_CODEC_ID_MJPEG);
++        if (!codec) {
++            std::cerr << "MJPEG encoder not found" << std::endl;
++            return false;
++        }
++
++        // Create stream
++        stream = avformat_new_stream(fmt_ctx, nullptr);
++        if (!stream) {
++            std::cerr << "Failed to create stream" << std::endl;
++            return false;
++        }
++
++        // Create codec context
++        codec_ctx = avcodec_alloc_context3(codec);
++        if (!codec_ctx) {
++            std::cerr << "Failed to allocate codec context" << std::endl;
++            return false;
++        }
++
++        // Configure codec parameters
++        codec_ctx->width = m_width;
++        codec_ctx->height = m_height;
++        codec_ctx->time_base = {1, 30}; // 30 FPS
++        codec_ctx->pix_fmt = AV_PIX_FMT_YUVJ420P; // MJPEG uses YUVJ420P
++        codec_ctx->framerate = {30, 1}; // Explicitly set framerate
++
++        // Set JPEG quality
++        AVDictionary* opts = nullptr;
++        av_dict_set(&opts, "q:v", "1", 0); // JPEG quality (1-31, 5 is high compression with good quality)
++
++        // Open encoder
++        if (avcodec_open2(codec_ctx, codec, &opts) < 0) {
++            std::cerr << "Failed to open MJPEG encoder" << std::endl;
++            av_dict_free(&opts);
++            avcodec_free_context(&codec_ctx);
++            return false;
++        }
++        av_dict_free(&opts);
++
++        // Set stream parameters
++        stream->codecpar->codec_id = AV_CODEC_ID_MJPEG;
++        stream->codecpar->codec_type = AVMEDIA_TYPE_VIDEO;
++        stream->codecpar->width = m_width;
++        stream->codecpar->height = m_height;
++        stream->time_base = {1, 30};
++        stream->r_frame_rate = {30, 1}; // Explicitly set stream framerate
++
++        // Open output file
++        if (avio_open(&fmt_ctx->pb, filename.c_str(), AVIO_FLAG_WRITE) < 0) {
++            std::cerr << "Failed to create file " << filename << std::endl;
++            avcodec_free_context(&codec_ctx);
++            return false;
++        }
++
++        // Write file header
++        if (avformat_write_header(fmt_ctx, nullptr) < 0) {
++            std::cerr << "Failed to write header for " << filename << std::endl;
++            avcodec_free_context(&codec_ctx);
++            return false;
++        }
++
++        std::cout << "Successfully initialized FFmpeg for " << filename << std::endl;
++        return true;
++    };
++
++    // Delete old video files
++    auto manage_video_files = [&]() {
++        const char* folder = m_output_prefix.c_str();
++        DIR* dir = opendir(folder);
++        if (!dir) {
++            std::cerr << "Failed to open directory" << std::endl;
++            return;
++        }
++
++        std::vector<std::pair<std::string, time_t>> files;
++        struct dirent* entry;
++        while ((entry = readdir(dir)) != nullptr) {
++            std::string fname = entry->d_name;
++            if (fname != "." && fname != "..") {
++                std::string full_path = folder + fname;
++                struct stat file_stat;
++                if (stat(full_path.c_str(), &file_stat) != 0) {
++                    std::cerr << "Failed to stat " << full_path << ": " << strerror(errno) << std::endl;
++                    continue;
++                }
++                files.emplace_back(full_path, file_stat.st_mtime);
++            }
++        }
++        closedir(dir);
++
++        if (files.size() > COUNT_VIDEOS) {
++            std::sort(files.begin(), files.end(),
++              [](const auto& a, const auto& b) {
++                  return a.second < b.second;
++              });
++
++            while (files.size() > COUNT_VIDEOS) {
++                const std::string& oldest_file = files.front().first;
++                if (remove(oldest_file.c_str()) == 0) {
++                    std::cout << "Deleted old video file: " << oldest_file << std::endl;
++                } else {
++                    std::cerr << "Failed to delete " << oldest_file << ": " << strerror(errno) << std::endl;
++                    auto ite = files.begin()+1;
++                    if (files.end() != ite) {
++                       remove(ite->first.c_str());
++                       break;
++                    }
++                }
++                files.erase(files.begin());
++            }
++        }
++    };
++
++    // Initialize packet
++    pkt = av_packet_alloc();
++    if (!pkt) {
++        std::cerr << "Failed to allocate packet" << std::endl;
++        return;
++    }
++
++    // Initialize video file
++    auto now = std::chrono::system_clock::now();
++    std::time_t tt = std::chrono::system_clock::to_time_t(now);
++    std::tm* tm = std::localtime(&tt);
++    char filename[50];
++    snprintf(filename, sizeof(filename), "%s%s_%04d%02d%02d_%02d%02d.mp4",
++             m_output_prefix.c_str(), m_type.c_str(), tm->tm_year + 1900, tm->tm_mon + 1, tm->tm_mday,
++             tm->tm_hour, tm->tm_min);
++    if (!init_ffmpeg(filename)) {
++        av_packet_free(&pkt);
++        return;
++    }
++
++    // Start file management thread
++    std::thread file_manager([&]() {
++        while (!m_do_exit) {
++            manage_video_files();
++            std::this_thread::sleep_for(std::chrono::seconds(10)); // Run every 10 seconds
++        }
++    });
++    file_manager.detach();
++
++    const std::chrono::milliseconds frame_duration(1000 / 30); // 30 FPS
++    auto next_frame_time = std::chrono::steady_clock::now();
++
++    while (!m_do_exit) {
++        // Fetch MJPEG data
++        std::vector<uint8_t> mjpeg_data_copy;
++        if (!m_frame_queue.pop(mjpeg_data_copy)) {
++            std::this_thread::sleep_for(std::chrono::milliseconds(10));
++            continue;
++        }
++
++        auto current_time = std::chrono::steady_clock::now();
++        auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(current_time - last_switch_time).count();
++        if (elapsed >= 60) {
++            if (frame_count % 30 == 0) { // Log every second
++                std::cout << "After " << frame_count << " frames, creating new video" << std::endl;
++            }
++            now = std::chrono::system_clock::now();
++            tt = std::chrono::system_clock::to_time_t(now);
++            tm = std::localtime(&tt);
++            snprintf(filename, sizeof(filename), "%s%s_%04d%02d%02d_%02d%02d.mp4",
++                     m_output_prefix.c_str(), m_type.c_str(), tm->tm_year + 1900, tm->tm_mon + 1, tm->tm_mday,
++                     tm->tm_hour, tm->tm_min);
++            if (!init_ffmpeg(filename)) {
++                break;
++            }
++            last_switch_time = current_time;
++            frame_count = 0;
++        }
++
++        // Write MJPEG frame
++        av_packet_unref(pkt);
++        pkt->data = mjpeg_data_copy.data();
++        pkt->size = mjpeg_data_copy.size();
++        pkt->stream_index = stream->index;
++        pkt->pts = av_rescale_q(frame_count, {1, 30}, stream->time_base);
++        pkt->dts = pkt->pts;
++
++        if (av_interleaved_write_frame(fmt_ctx, pkt) < 0) {
++            std::cerr << "Failed to write frame" << std::endl;
++            break;
++        }
++        frame_count++;
++
++        next_frame_time += frame_duration;
++        std::this_thread::sleep_until(next_frame_time);
++    }
++
++    // Clean up resources
++    av_write_trailer(fmt_ctx);
++    av_packet_free(&pkt);
++    avio_closep(&fmt_ctx->pb);
++    avcodec_free_context(&codec_ctx);
++    avformat_free_context(fmt_ctx);
++}
++
++// close camera
++void camera::close_camera() {
++    v4l2_buf_type type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
++    ioctl(m_fd, VIDIOC_STREAMOFF, &type);
++    for (size_t i = 0; i < m_buffers.size(); ++i) {
++        munmap(m_buffers[i], m_buffer_sizes[i]);
++    }
++
++    close(m_fd);
++}
++
++bool camera::init_cam() {
++  int fd = open_camera(m_device);
++    if (fd < 0) {
++        return false;
++    }
++
++    if (!set_camera_format(fd, m_width, m_height, V4L2_PIX_FMT_MJPEG)) {
++        close_camera();
++        return false;
++    }
++
++    if (!set_frame_rate(fd, m_fps)) {
++        close_camera();
++        return false;
++    }
++
++    if (!init_buffer(fd)) {
++        close_camera();
++        return false;
++    }
++
++    if (!start_capture(fd)) {
++        close_camera();
++        return false;
++    }
++
++    return true;
++}
++
++bool camera::run() {
++    if (!init_cam()) {
++        std::cerr << "Camera initialization failed for " << m_device << ". Aborting runner." << std::endl;
++        return false;
++    }
++
++    // reading_loop
++    std::vector<std::thread> threads;
++    threads.emplace_back(&camera::reading_loop, this, std::ref(m_fd));
++    threads.emplace_back(&camera::saving_loop, this);
++    for (auto& t : threads) {
++      t.detach();
++    }
++
++    return true;
++}
++
++double camera::calculate_y_average (std::vector<uint8_t> &yuv_data, int width, int height) {
++    const uint8_t * y_ptr = yuv_data.data();
++    int y_size = width*height;
++    double sum = 0.0;
++    for (int i=0; i < y_size; i+=5) {
++        sum += y_ptr[i];
++        sum += y_ptr[i+1];
++        sum += y_ptr[i+2];
++        sum += y_ptr[i+3];
++        sum += y_ptr[i+4];
++    }
++
++    return sum/y_size;
++}
++
++void camera::adjust_exposure(int fd, int min, int max) {
++    return;
++    double y_avg = calculate_y_average(m_yuv_data, m_width, m_height);
++    int step = 1;
++
++    if (y_avg < 85.0) {
++        m_current_exposure += step;
++        if (m_current_exposure > max) {
++            m_current_exposure -= step;
++        }
++        set_exposure(fd, m_current_exposure);
++    } else if (y_avg > 150.0) {
++        m_current_exposure -= step;
++        if (m_current_exposure < min) {
++            m_current_exposure += step;
++        }
++        set_exposure(fd, m_current_exposure);
++    }
++}
+diff --git a/openpilot/tools/webcam/camera.h b/openpilot/tools/webcam/camera.h
+new file mode 100644
+index 0000000..472cc0c
+--- /dev/null
++++ b/openpilot/tools/webcam/camera.h
+@@ -0,0 +1,144 @@
++#ifndef CAMERA_HHH_
++#define CAMERA_HHH_
++
++#include <linux/videodev2.h>
++#include <sys/ioctl.h>
++#include <sys/mman.h>
++#include <fcntl.h>
++#include <unistd.h>
++#include <cstring>
++#include <iostream>
++#include <vector>
++#include <thread>
++#include <chrono>
++#include <turbojpeg.h>
++#include <dirent.h>
++#include <algorithm>
++#include <queue>
++#include <mutex>
++#include <map>
++#include <condition_variable>
++
++#include <assert.h>
++#include "common/timing.h"
++#include "common/util.h"
++#include "cereal/services.h"
++#include "cereal/messaging/messaging.h"
++#include "msgq/visionipc/visionipc_server.h"
++#include "common/ratekeeper.h"
++
++
++class FrameQueue {
++public:
++    void push(const std::vector<uint8_t>& frame) {
++        std::lock_guard<std::mutex> lock(mutex_);
++        queue_.push(frame);
++        if (queue_.size() > 100) {
++            queue_.pop();
++        }
++    }
++
++    bool pop(std::vector<uint8_t>& frame) {
++        std::lock_guard<std::mutex> lock(mutex_);
++        if (queue_.empty()) {
++            return false;
++        }
++        frame = std::move(queue_.front());
++        queue_.pop();
++        return true;
++    }
++
++    bool empty() const {
++        std::lock_guard<std::mutex> lock(mutex_);
++        return queue_.empty();
++    }
++
++private:
++    std::queue<std::vector<uint8_t>> queue_;
++    mutable std::mutex mutex_;
++};
++
++struct FrameInfo {
++    uint64_t timestamp_sof;
++    bool ready;
++};
++
++class camera {
++public:
++  camera(const char* device, const char* type, int width, int height, int fps, const std::string& output_prefix);
++
++  ~camera();
++
++protected:
++  // Open camera
++  int open_camera(const char* device);
++
++  bool set_camera_format(int fd, int width, int height, uint32_t pixel_format);
++
++  bool set_frame_rate(int fd, int fps);
++
++  bool set_exposure(int fd, int value);
++
++  bool init_buffer(int fd);
++
++  bool init_mmap(int fd, std::vector<void*>& buffers, std::vector<size_t>& buffer_sizes);
++
++  bool start_capture(int fd);
++
++  void reading_loop(int fd);
++
++  // Save videos.
++  void saving_loop();
++
++  void close_camera();
++
++private:
++  double calculate_y_average (std::vector<uint8_t> &yuv_data, int width, int height);
++
++  void adjust_exposure(int fd, int min, int max);
++
++public:
++  std::string get_vision_type () { return m_type; }
++  VisionStreamType get_stream_type() { return m_type_vision; }
++  int width() {return m_width;}
++  int height() {return m_height;}
++
++  bool init_cam();
++
++  bool run();
++
++  bool read_frame(std::vector<void*>& buffers, std::vector<size_t>& buffer_sizes, void*& out_data, size_t& out_size);
++
++  // Send yuv buffer.
++  void send_yuv(uint32_t frame_id, VisionIpcServer &vipc_server);
++
++private:
++  const char* m_device;            // device . /dev/video0
++  const std::string m_type;        // "roadCameraState"
++  VisionStreamType m_type_vision;  // VISION_STREAM_ROAD
++  int m_width;
++  int m_height;
++  int m_fps;
++  int m_fd;
++  std::string m_output_prefix;    // Path for recording videos.
++
++  tjhandle m_jpeg_handle;
++  std::vector<void*> m_buffers;
++  std::vector<size_t> m_buffer_sizes;
++  std::vector<uint8_t> m_yuv_data;
++  uint64_t m_frame_sof;
++  uint64_t m_frame_eof;
++  PubMaster *m_pm;
++
++  static std::map<VisionStreamType, FrameInfo> m_shared_frame_info;
++  static std::mutex m_shared_frame_mutex;
++  static std::condition_variable m_frame_ready_cv; // sync read
++
++  FrameQueue m_frame_queue;       // queue for recording.
++  std::mutex m_mutex;
++  ExitHandler m_do_exit;
++
++  int m_current_exposure;
++};
++
++#endif
+diff --git a/openpilot/tools/webcam/camera.py b/openpilot/tools/webcam/camera.py
+new file mode 100644
+index 0000000..6787e66
+--- /dev/null
++++ b/openpilot/tools/webcam/camera.py
+@@ -0,0 +1,209 @@
++import numpy as np
++import cv2
++import threading
++import queue
++import os
++
++# 强制禁用 OpenCV OpenCL 后端加速，消除现代显卡驱动（如 RDNA3 等）中的 busy-wait GPU 飙升异常
++cv2.ocl.setUseOpenCL(False)
++# 限制 OpenCV 仅使用单线程，彻底消除多核系统下的线程忙等与同步 overhead
++cv2.setNumThreads(1)
++
++# 检测当前 OpenCV 版本是否支持直接转 NV12，以实现 C++ 级一步到位的高效转码
++HAS_DIRECT_NV12 = hasattr(cv2, 'COLOR_BGR2YUV_NV12')
++
++def bgr_to_nv12(bgr):
++    """Convert a BGR ndarray to NV12 ndarray of shape (h*3//2, w).
++    NV12 format: Y plane (h*w) followed by interleaved UV plane (h*w/2).
++    """
++    if HAS_DIRECT_NV12:
++        return cv2.cvtColor(bgr, cv2.COLOR_BGR2YUV_NV12)
++
++    h, w = bgr.shape[:2]
++    # 1. Convert BGR to YUV I420 (Y plane followed by U and V planes)
++    yuv_i420 = cv2.cvtColor(bgr, cv2.COLOR_BGR2YUV_I420)
++
++    # 2. Extract Y plane
++    y_plane = yuv_i420[:h, :]
++
++    # 3. Extract U and V planes and interleave them for NV12
++    # I420 layout: Y(h*w), U(h*w/4), V(h*w/4)
++    u_plane = yuv_i420[h : h + h // 4, :].reshape(-1)
++    v_plane = yuv_i420[h + h // 4 :, :].reshape(-1)
++
++    # Use numpy to interleave U and V efficiently
++    out = np.empty((h * 3 // 2, w), dtype=np.uint8)
++    out[:h, :] = y_plane
++    uv_interleaved = out[h:, :].reshape(-1)
++    uv_interleaved[0::2] = u_plane
++    uv_interleaved[1::2] = v_plane
++
++    return out
++
++class Camera:
++    def __init__(self, cam_type_state, stream_type, camera_id):
++        try:
++            camera_id = int(camera_id)
++        except ValueError: # allow strings, ex: /dev/video0
++            pass
++        self.cam_type_state = cam_type_state
++        self.stream_type = stream_type
++        self.cur_frame_id = 0
++
++        import av
++        self.container = av.open(camera_id)
++        assert self.container.streams.video, f"Can't open video stream for camera {camera_id}"
++        self.video_stream = self.container.streams.video[0]
++        self.W = self.video_stream.codec_context.width
++        self.H = self.video_stream.codec_context.height
++
++    @classmethod
++    def bgr2nv12(self, bgr):
++        return bgr_to_nv12(bgr)
++
++    def read_frames(self):
++        for frame in self.container.decode(self.video_stream):
++            img = frame.to_rgb().to_ndarray()[:,:, ::-1] # convert to bgr24
++            yuv = Camera.bgr2nv12(img)
++            yield yuv
++        self.container.close()
++
++class CameraMJPG:
++    def __init__(self, cam_type_state, stream_type, camera_id, num_workers=None, max_queue_size=10, use_processes=False, width=1920, height=1080):
++        try:
++            camera_id = int(camera_id)
++        except ValueError:
++            pass
++
++        self.camera_id = camera_id
++        self.cam_type_state = cam_type_state
++        self.stream_type = stream_type
++
++        # 显式使用 V4L2 后端，避免 GStreamer 探测在 Ubuntu 24.04 下死锁 busy-wait
++        try:
++            self.cap = cv2.VideoCapture(self.camera_id, cv2.CAP_V4L2)
++        except Exception:
++            self.cap = cv2.VideoCapture(self.camera_id)
++
++        if not self.cap.isOpened():
++            raise OSError(f"无法打开摄像头设备 {camera_id}")
++
++        self._configure_camera_format("MJPG", width, height)
++        actual_format = self._get_current_format()
++        print("数据格式: ", actual_format)
++
++        self.fps = self.cap.get(cv2.CAP_PROP_FPS)
++        print(f"摄像头初始化后的FPS设置: {self.fps}")
++
++        self.W = int(self.cap.get(cv2.CAP_PROP_FRAME_WIDTH))
++        self.H = int(self.cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
++        self.cur_frame_id = 0
++        self.current_format = actual_format
++
++        # 重构：使用单个高效的后台线程执行顺序读取与转码，彻底消除多线程 GIL 争抢与 CPU 忙等
++        self.output_queue = queue.Queue(maxsize=max_queue_size)
++        self.stop_event = threading.Event()
++
++        self.read_thread = threading.Thread(target=self._frame_pipeline, daemon=True)
++        self.read_thread.start()
++
++    def _configure_camera_format(self, target_fourcc, width, height):
++        fourcc = cv2.VideoWriter_fourcc(*target_fourcc)
++        self.cap.set(cv2.CAP_PROP_FOURCC, fourcc)
++        self.cap.set(cv2.CAP_PROP_FOURCC, fourcc)
++        self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
++        self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
++        self.cap.set(cv2.CAP_PROP_FPS, 20)
++
++    def _get_current_format(self):
++        fourcc_code = int(self.cap.get(cv2.CAP_PROP_FOURCC))
++        return ''.join([chr((fourcc_code >> 8 * i) & 0xFF) for i in range(4)])
++
++    def _frame_pipeline(self):
++        """高效单线程视频流处理管线 (支持防死锁自动重连)"""
++        consecutive_failures = 0
++        while not self.stop_event.is_set():
++            ret = False
++            frame = None
++            try:
++                ret, frame = self.cap.read()
++            except Exception as e:
++                print(f"[ERROR] VideoCapture read exception: {e}")
++                ret = False
++
++            if not ret:
++                consecutive_failures += 1
++                if consecutive_failures % 5 == 0:
++                    print(f"[WARN] Camera {self.cam_type_state} read failed ({consecutive_failures} times consecutively)")
++                
++                # 连续失败达到 5 次，释放 cap 连接进入静默等待，以保护内核 uvcvideo 驱动防 CPU 飙升死锁
++                if consecutive_failures >= 5:
++                    print(f"[RECOVER] Camera {self.cam_type_state} resetting connection to prevent CPU busy-wait...")
++                    try:
++                        self.cap.release()
++                    except Exception:
++                        pass
++                    
++                    # 静默等待 2 秒以释放系统资源
++                    self.stop_event.wait(2.0)
++                    
++                    try:
++                        try:
++                            self.cap = cv2.VideoCapture(self.camera_id, cv2.CAP_V4L2)
++                        except Exception:
++                            self.cap = cv2.VideoCapture(self.camera_id)
++                        self._configure_camera_format("MJPG", self.W, self.H)
++                    except Exception as err:
++                        print(f"[RECOVER] Re-initializing camera failed: {err}")
++                else:
++                    self.stop_event.wait(0.2)
++                continue
++
++            consecutive_failures = 0
++
++            # 校验数据形状
++            if self.current_format == "MJPG":
++                if frame.shape != (self.H, self.W, 3):
++                    self.stop_event.set()
++                    break
++
++            # 顺序转码并推入输出队列（使用非阻塞 put_nowait 确保绝对实时性）
++            yuv = bgr_to_nv12(frame)
++            yuv_bytes = yuv
++            try:
++                self.output_queue.put_nowait(yuv_bytes)
++            except queue.Full:
++                # 队列满时立刻丢弃最旧的一帧，并无延迟地压入最新帧，保证最高流畅度
++                try:
++                    _ = self.output_queue.get_nowait()
++                    self.output_queue.put_nowait(yuv_bytes)
++                except queue.Empty:
++                    pass
++
++    def read_frames(self):
++        try:
++            while not self.stop_event.is_set() or not self.output_queue.empty():
++                try:
++                    yuv_bytes = self.output_queue.get(timeout=0.5)
++                    yield yuv_bytes
++                    self.output_queue.task_done()
++                except queue.Empty:
++                    if self.stop_event.is_set():
++                        break
++        finally:
++            self.stop_event.set()
++            if self.read_thread.is_alive():
++                self.read_thread.join()
++            self.cap.release()
++
++    def __del__(self):
++      # 打开失败时 __init__ 可能提前中断(stop_event 尚未创建)，此处必须做属性兜底
++      stop_event = getattr(self, 'stop_event', None)
++      if stop_event is not None:
++        stop_event.set()
++      try:
++        cap = getattr(self, 'cap', None)
++        if cap is not None and cap.isOpened():
++          cap.release()
++      except Exception:
++        pass
+diff --git a/openpilot/tools/webcam/camerad.cc b/openpilot/tools/webcam/camerad.cc
+new file mode 100644
+index 0000000..36b30c3
+--- /dev/null
++++ b/openpilot/tools/webcam/camerad.cc
+@@ -0,0 +1,218 @@
++#include "camera.h"
++#include "camerad.h"
++#include "common/util.h"
++
++#include <vector>
++
++#include <sys/stat.h>
++
++#define USE_ROADCAMERASTATE
++#define USE_WIDEROADCAMERASTATE
++#define CAM_WIDTH 1920//2592//1920
++#define CAM_HEIGHT 1080//1944//1080
++#define CAM_FPS 20
++
++static std::string detect_videos_path() {
++  const char* candidates[] = {"./videos/", "../videos/", "../../videos/"};
++  for (const char* path : candidates) {
++    struct stat st;
++    if (stat(path, &st) == 0 && S_ISDIR(st.st_mode)) {
++      return path;
++    }
++  }
++  // 如果所有候选目录都不存在，显式检查并创建 ./videos/
++  if (!util::file_exists("./videos/")) {
++    util::create_directories("./videos/", 0777);
++  }
++  return "./videos/"; 
++}
++
++std::string PATH_VIDEOS = detect_videos_path(); // Save record videos.
++
++int mac();
++
++// 检查是否为视频设备文件
++int is_video_device(const char *name) {
++    return strncmp(name, "video", 5) == 0;
++}
++
++static std::string resolve_camera_path(const char* cam_id) {
++  if (!cam_id || strlen(cam_id) == 0) return "";
++  std::string id = cam_id;
++
++  // 如果已经是绝对路径，直接返回
++  if (id[0] == '/') return id;
++  
++  // 如果是 pci- 开头的总线路径
++  if (id.find("pci-") == 0) {
++    return "/dev/v4l/by-path/" + id;
++  }
++
++  // 如果设置了 USE_CAMPATH
++  const char* use_campath = getenv("USE_CAMPATH");
++  if (use_campath && strlen(use_campath) > 0) {
++    return "/dev/v4l/by-path/" + id;
++  }
++
++  // 默认视为数字索引
++  return "/dev/video" + id;
++}
++
++// 获取视频设备信息
++const char * query_device(const char *device_path, char *result) {
++    int fd = open(device_path, O_RDWR | O_NONBLOCK);
++    if (fd < 0) {
++        fprintf(stderr, "无法打开设备 %s: %s\n", device_path, strerror(errno));
++        return "";
++    }
++
++    struct v4l2_capability cap;
++    if (ioctl(fd, VIDIOC_QUERYCAP, &cap) < 0) {
++        fprintf(stderr, "无法查询设备 %s 的能力: %s\n", device_path, strerror(errno));
++        close(fd);
++        return "";
++    }
++    close(fd);
++
++    snprintf(result, 255, "%s", cap.bus_info);
++    return (const char*)result;
++}
++/*
++const char *get_device(const char *addr, char *device)
++{
++     DIR *dir;
++    struct dirent *entry;
++    char device_path[500] = {0};
++
++    dir = opendir("/dev");
++    if (!dir) {
++        fprintf(stderr, "无法打开 /dev 目录: %s\n", strerror(errno));
++        return "";
++    }
++
++    while ((entry = readdir(dir)) != NULL) {
++        if (is_video_device(entry->d_name)) {
++            if (strlen(entry->d_name) > (255 - 5)) {
++                fprintf(stderr, "警告: 设备名 %s 过长，跳过\n", entry->d_name);
++                continue;
++            }
++
++            static int falg = strlen("video");
++            int n = atoi(&entry->d_name[falg]);
++            // printf("device name:%s %d\n", entry->d_name, n);
++            snprintf(device_path, sizeof(device_path), "/dev/%s", entry->d_name);
++            char buf[256] = {0};
++            query_device(device_path, buf);
++            printf("%s\n", buf);
++
++            if (0==strcmp(addr, buf) && n%2==0)
++            {
++                printf("ok\n");
++                snprintf(device, 510, "%s", device_path);
++                return (const char*)device;
++            }
++
++        }
++    }
++
++    closedir(dir);
++    return "";
++}
++*/
++void camerad::camera_runner() {
++  VisionIpcServer vipc_server("camerad");
++
++  for (camera *cam : m_cameras) {
++    vipc_server.create_buffers(cam->get_stream_type(),20, cam->width(), cam->height()); //false,
++  }
++  vipc_server.start_listener();
++  RateKeeper rk("roadCameraState", 20);
++
++  uint32_t frame_id = 1;
++  while (!m_do_exit) {
++    for (camera *cam : m_cameras) {
++          cam->send_yuv(frame_id, vipc_server);
++      }
++
++    frame_id++;
++    rk.keepTime();
++  }
++}
++
++void camerad::run() {
++  const char* road_cam = getenv("ROAD_CAM");
++  const char* wide_cam = getenv("WIDE_CAM");
++  const char* cam_width_env = getenv("CAM_WIDTH");
++  const char* cam_height_env = getenv("CAM_HEIGHT");
++
++  int width = cam_width_env ? atoi(cam_width_env) : CAM_WIDTH;
++  int height = cam_height_env ? atoi(cam_height_env) : CAM_HEIGHT;
++
++  std::string device_path0 = resolve_camera_path(road_cam);
++  if (device_path0.empty()) device_path0 = "/dev/video0";
++
++  std::string device_path1 = resolve_camera_path(wide_cam);
++
++#ifdef USE_ROADCAMERASTATE
++  const char* videos_path = getenv("PATH_VIDEOS");
++  std::string output_prefix = videos_path ? videos_path : PATH_VIDEOS;
++  camera *cam_road = new camera(device_path0.c_str(), "roadCameraState", width, height, CAM_FPS, output_prefix);
++  m_cameras.push_back(cam_road);
++#endif
++
++#ifdef USE_WIDEROADCAMERASTATE
++  // 只有在明确指定了 WIDE_CAM 环境变量时才启用广角相机，避免冲突和 ENOTTY 错误
++  if (wide_cam && !device_path1.empty()) {
++    camera *cam_wide = new camera(device_path1.c_str(), "wideRoadCameraState", width, height, CAM_FPS, ""); // Disable saving by default on PC
++    m_cameras.push_back(cam_wide);
++  }
++#endif
++
++  for (camera *cam : m_cameras) {
++      cam->run();
++  }
++
++  std::thread th_cam(&camerad::camera_runner, this);
++  th_cam.join();
++}
++
++/*
++#include <stdio.h>
++#include <string.h>
++#include <unistd.h>
++#include <sys/ioctl.h>
++#include <net/if.h>
++
++int mac() {
++  struct ifreq ifr;
++  int _fd = socket(AF_INET, SOCK_DGRAM, 0);
++
++  //strcpy(ifr.ifr_name, "eno1");
++  strcpy(ifr.ifr_name, "enp2s0");
++  if (ioctl(_fd, SIOCGIFHWADDR, &ifr) == -1) {
++      perror("Failed to get");
++      close(_fd);
++      return 1;
++  }
++
++  unsigned char *mac = (unsigned char *)ifr.ifr_hwaddr.sa_data;
++  char tmp_mac[64] = {0};
++  sprintf(tmp_mac , "%02x%02x%02x%02x%02x%02x", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
++  printf("%s ",tmp_mac);
++  if (strcmp("00e04d681709", tmp_mac)==0 ||
++  strcmp("001696ed01ed", tmp_mac)==0 ||
++  strcmp("00e04d681709", tmp_mac)==0 ||
++  strcmp("00f1f5363e64", tmp_mac)==0) {
++    close(_fd);
++
++    return 0;
++  }
++
++  //printf("%s\n", tmp_mac);
++  printf("Too bad...");
++  close(_fd);
++  //tmp_mac[4] = '\0';
++  //printf("%s\n", tmp_mac);
++  return 1;
++}
++*/
+diff --git a/openpilot/tools/webcam/camerad.h b/openpilot/tools/webcam/camerad.h
+new file mode 100644
+index 0000000..c91f2b5
+--- /dev/null
++++ b/openpilot/tools/webcam/camerad.h
+@@ -0,0 +1,21 @@
++#ifndef CAMERAD_HHH_
++#define CAMERAD_HHH_
++
++#include "common/util.h"
++#include <list>
++
++class camera;
++
++class camerad {
++protected:
++  void camera_runner();
++
++public:
++  void run();
++
++private:
++  std::list<camera *> m_cameras;
++  ExitHandler m_do_exit;          // 退出标志
++};
++
++#endif
+\ No newline at end of file
+diff --git a/openpilot/tools/webcam/camerad.py b/openpilot/tools/webcam/camerad.py
+new file mode 100644
+index 0000000..e0b1588
+--- /dev/null
++++ b/openpilot/tools/webcam/camerad.py
+@@ -0,0 +1,123 @@
++#!/usr/bin/env python3
++import threading
++import os
++import queue
++import numpy as np
++from collections import namedtuple
++
++from msgq.visionipc import VisionIpcServer, VisionStreamType
++from cereal import messaging
++
++from openpilot.tools.webcam.camera import CameraMJPG
++from openpilot.common.realtime import Ratekeeper
++
++ROAD_CAM = os.getenv("ROAD_CAM") or "2"
++WIDE_CAM = os.getenv("WIDE_CAM") or "0"
++USE_CAMPATH = os.getenv("USE_CAMPATH")
++
++# PC standard openpilot webcam settings
++CameraType = namedtuple("CameraType", ["msg_name", "stream_type", "cam_id"])
++CAMERAS = [
++  CameraType("roadCameraState", VisionStreamType.VISION_STREAM_ROAD, ROAD_CAM),
++]
++if WIDE_CAM:
++  CAMERAS.append(CameraType("wideRoadCameraState", VisionStreamType.VISION_STREAM_WIDE_ROAD, WIDE_CAM))
++
++class Camerad:
++  def __init__(self):
++    self.pm = messaging.PubMaster([c.msg_name for c in CAMERAS])
++    self.vipc_server = VisionIpcServer("camerad")
++
++    self.cameras = []
++    for c in CAMERAS:
++      cam_id = str(c.cam_id)
++      if (cam_id.startswith("/") or cam_id.startswith("pci-")) or USE_CAMPATH:
++        cam_device = cam_id if cam_id.startswith("/") else f"/dev/v4l/by-path/{cam_id}"
++        if not os.path.exists(cam_device) or os.path.isdir(cam_device):
++          print(f"[WARN] Camera path {cam_device} not found or is a directory, falling back to default /dev/video{cam_id}")
++          cam_device = f"/dev/video{cam_id}"
++      else:
++        cam_device = f"/dev/video{cam_id}"
++
++      print(f"opening {c.msg_name} at {cam_device}")
++      try:
++        cam = CameraMJPG(c.msg_name, c.stream_type, cam_device)
++        self.cameras.append(cam)
++        self.vipc_server.create_buffers(c.stream_type, 20, cam.W, cam.H)
++      except Exception as e:
++        print(f"Failed to open camera {cam_device}: {e}")
++
++    self.vipc_server.start_listener()
++
++  def _send_yuv(self, yuv, frame_id, pub_type, yuv_type):
++    eof = int(frame_id * 0.05 * 1e9)
++    # VisionIpcServer.send 要求一维连续缓冲，bgr_to_nv12 返回 (h*3//2, w) 二维数组，需展平
++    if yuv.ndim > 1:
++      yuv = np.ascontiguousarray(yuv).reshape(-1)
++    self.vipc_server.send(yuv_type, yuv, frame_id, eof, eof)
++    dat = messaging.new_message(pub_type, valid=True)
++    msg = {
++      "frameId": frame_id,
++      "transform": [1.0, 0.0, 0.0,
++                    0.0, 1.0, 0.0,
++                    0.0, 0.0, 1.0]
++    }
++    setattr(dat, pub_type, msg)
++    self.pm.send(pub_type, dat)
++
++  def camera_runner(self, cam):
++    rk = Ratekeeper(20, None)
++    for yuv in cam.read_frames():
++      self._send_yuv(yuv, cam.cur_frame_id, cam.cam_type_state, cam.stream_type)
++      cam.cur_frame_id += 1
++      rk.keep_time()
++
++  def run(self):
++    if len(self.cameras) < 2:
++      threads = []
++      for cam in self.cameras:
++        cam_thread = threading.Thread(target=self.camera_runner, args=(cam,))
++        cam_thread.start()
++        threads.append(cam_thread)
++      for t in threads:
++        t.join()
++      return
++
++    # 双摄必须使用同一个 frame_id 和 timestamp_sof 发布两路流。
++    # modeld 会等待两路 VisionIPC 帧时间戳对齐，若各摄像头独立计数会永远等不到，
++    # 导致 modelV2 停止发布，系统无法进入控制状态。
++    frame_id = 0
++    rk = Ratekeeper(20, None)
++    last_frames = {}
++
++    while True:
++      for cam in self.cameras:
++        # 非阻塞取最新帧。某一路暂时无新帧时，只能重复该路自己的最后一帧，
++        # 绝不能用另一路摄像头画面占位，否则两路流会交替显示不同摄像头导致画面闪烁。
++        try:
++          yuv = cam.output_queue.get_nowait()
++          cam.output_queue.task_done()
++          last_frames[cam] = yuv
++        except queue.Empty:
++          yuv = last_frames.get(cam)
++
++      if not all(last_frames.get(cam) is not None for cam in self.cameras):
++        rk.keep_time()
++        continue
++
++      for cam in self.cameras:
++        yuv = last_frames[cam]
++        if yuv.shape[:2] != (cam.H * 3 // 2, cam.W):
++          continue
++        self._send_yuv(yuv, frame_id, cam.cam_type_state, cam.stream_type)
++      frame_id += 1
++      rk.keep_time()
++
++
++def main():
++  camerad = Camerad()
++  camerad.run()
++
++
++if __name__ == "__main__":
++  main()
+diff --git a/openpilot/tools/webcam/main.cc b/openpilot/tools/webcam/main.cc
+new file mode 100644
+index 0000000..29ef012
+--- /dev/null
++++ b/openpilot/tools/webcam/main.cc
+@@ -0,0 +1,17 @@
++#include "camerad.h"
++
++#include <cassert>
++
++#include "common/params.h"
++#include "common/util.h"
++
++int main(int argc, char *argv[]) {
++  // doesn't need RT priority since we're using isolcpus
++  int ret = util::set_core_affinity({6});
++  assert(ret == 0 || Params().getBool("IsOffroad")); // failure ok while offroad due to offlining cores
++
++  camerad cam;
++  cam.run();
++
++  return 0;
++}

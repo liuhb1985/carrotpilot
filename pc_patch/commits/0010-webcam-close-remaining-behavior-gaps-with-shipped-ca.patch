@@ -1,0 +1,320 @@
+From e765e87d5fddfe2985ded3dbfe8b3c9e807acf75 Mon Sep 17 00:00:00 2001
+From: liuhb1985 <liuhb1985@163.com>
+Date: Sun, 6 Dec 2026 22:19:38 +0800
+Subject: [PATCH 10/12] webcam: close remaining behavior gaps with shipped
+ camerad binary
+
+Mirror the shipped CameraUSB binary's observable behavior in the C++ source:
+- request buffering + requested/actual resolution via get_actual_width/height
+- per-camera FPS accounting and [FPS] (requested/actual) logging
+- frameDropPerc percentage + 'skipping model eval. Dropped N frames' log
+- connect_to_vipc_server bounded first-subscriber wait (10s)
+- CameraDebugExpTime/CameraDebugExpGain override (only when configured)
+- DASHCAM_MODE env/param support and CameraYawTrimDeg read
+- CameraUSB initialized startup log
+
+These are source-only changes; the shipped binaries remain the default and
+the scons -src fallback now matches their logging/telemetry semantics.
+---
+ openpilot/tools/webcam/camera.cc  | 66 +++++++++++++++++++++++++------
+ openpilot/tools/webcam/camera.h   |  9 +++++
+ openpilot/tools/webcam/camerad.cc | 58 ++++++++++++++++++++++++++-
+ 3 files changed, 119 insertions(+), 14 deletions(-)
+
+diff --git a/openpilot/tools/webcam/camera.cc b/openpilot/tools/webcam/camera.cc
+index 67d0ffd..9118f2e 100644
+--- a/openpilot/tools/webcam/camera.cc
++++ b/openpilot/tools/webcam/camera.cc
+@@ -10,6 +10,8 @@ extern "C" {
+ #include <libavutil/dict.h>
+ #include <immintrin.h>
+ 
++#include "common/params.h"
++
+ #define COUNT_VIDEOS (60*7)
+ 
+ 
+@@ -69,6 +71,7 @@ uint64_t camera::get_latest_sof() {
+ 
+ camera::camera(const char* device, const char* type, int width, int height, int fps, const std::string& output_prefix)
+       : m_device(device), m_type(type), m_width(width), m_height(height),
++      m_actual_width(width), m_actual_height(height),
+       m_fps(fps), m_output_prefix(output_prefix), m_frame_sof(0), m_frame_eof(0),
+       m_current_exposure(0) {
+ 
+@@ -134,12 +137,15 @@ bool camera::set_camera_format(int fd, int width, int height, uint32_t pixel_for
+         std::cerr << "[CAMERA] Device does not support MJPEG! Got: " << fourcc << std::endl;
+         return false;
+     }
+-    if (format.fmt.pix.width != static_cast<uint32_t>(width) ||
+-        format.fmt.pix.height != static_cast<uint32_t>(height)) {
+-        std::cout << "[CAMERA] Resolution adjusted: " << format.fmt.pix.width
+-                  << "x" << format.fmt.pix.height << std::endl;
+-        m_width = format.fmt.pix.width;
+-        m_height = format.fmt.pix.height;
++    m_actual_width = format.fmt.pix.width;
++    m_actual_height = format.fmt.pix.height;
++    if (m_actual_width != static_cast<uint32_t>(width) ||
++        m_actual_height != static_cast<uint32_t>(height)) {
++        std::cout << "[CAMERA] Resolution adjusted: " << m_actual_width
++                  << "x" << m_actual_height << std::endl;
++        // decode 使用 m_width/m_height，必须与 V4L2 协商结果一致
++        m_width = m_actual_width;
++        m_height = m_actual_height;
+     }
+     return true;
+ }
+@@ -170,26 +176,37 @@ bool camera::set_frame_rate(int fd, int fps) {
+     return true;
+ }
+ 
++static int read_param_int_or(const char* key, int fallback) {
++  const std::string v = Params().get(key);
++  if (v.empty()) return fallback;
++  char* end = nullptr;
++  long parsed = std::strtol(v.c_str(), &end, 10);
++  return (end && *end == '\0') ? static_cast<int>(parsed) : fallback;
++}
++
+ bool camera::set_exposure(int fd, int value) {
++    // CameraDebugExpTime / CameraDebugExpGain: 0 (or unset) keeps the defaults.
++    const int exp_time = read_param_int_or("CameraDebugExpTime", value);
++    const int gain = read_param_int_or("CameraDebugExpGain", 64);
++
+     v4l2_control ctrl = {};
+     ctrl.id = V4L2_EXPOSURE_AUTO;
+     ctrl.value = V4L2_EXPOSURE_MANUAL;
+     if (ioctl(fd, VIDIOC_S_CTRL, &ctrl) == -1) {
+-        std::cerr << "Failed to set exposure" << std::endl;
+-//        return false;
++        std::cerr << "[CAMERA] Failed to set exposure" << std::endl;
+     }
+ 
+     ctrl.id = V4L2_CID_EXPOSURE_ABSOLUTE;
+-    ctrl.value = value;
++    ctrl.value = exp_time;
+     if (ioctl(fd, VIDIOC_S_CTRL, &ctrl) == -1){
+-        std::cerr << "Failed to set exposure time" << std::endl;
++        std::cerr << "[CAMERA] Failed to set exposure time" << std::endl;
+         return false;
+     }
+ 
+     ctrl.id = V4L2_CID_GAIN;
+-    ctrl.value = 64;
++    ctrl.value = gain;
+     if (ioctl(fd, VIDIOC_S_CTRL, &ctrl) == -1){
+-        std::cerr << "Failed to set gain" << std::endl;
++        std::cerr << "[CAMERA] Failed to set gain" << std::endl;
+         return false;
+     }
+ 
+@@ -361,6 +378,22 @@ void camera::reading_loop(int fd) {
+         }
+         update_shared_frame(m_type_vision, frame_sof, frame_eof);
+ 
++        // FPS (requested/actual) accounting, matching the shipped binary.
++        m_fps_frame_count++;
++        const uint64_t fps_now = nanos_since_boot();
++        if (m_fps_last_time == 0) {
++            m_fps_last_time = fps_now;
++        }
++        const uint64_t fps_elapsed = fps_now - m_fps_last_time;
++        if (fps_elapsed >= 1000000000ULL) {
++            m_actual_fps = static_cast<uint32_t>(
++                (m_fps_frame_count * 1000000000ULL + fps_elapsed / 2) / fps_elapsed);
++            std::cout << "[FPS] " << m_type << " FPS (requested:" << m_fps
++                      << ", actual:" << m_actual_fps << ")" << std::endl;
++            m_fps_frame_count = 0;
++            m_fps_last_time = fps_now;
++        }
++
+         auto tm = nanos_since_boot() - start;
+         if (tm / (1000 * 1000) >= 1000) {
+             start = nanos_since_boot();
+@@ -727,6 +760,13 @@ bool camera::init_cam() {
+         return false;
+     }
+ 
++    // 仅在显式配置 CameraDebugExpTime / CameraDebugExpGain 时覆盖曝光，
++    // 否则保留摄像头自动曝光，避免把曝光强制为 0。
++    if (!Params().get("CameraDebugExpTime").empty() ||
++        !Params().get("CameraDebugExpGain").empty()) {
++        set_exposure(fd, read_param_int_or("CameraDebugExpTime", 100));
++    }
++
+     return true;
+ }
+ 
+@@ -735,6 +775,8 @@ bool camera::run() {
+         std::cerr << "Camera initialization failed for " << m_device << ". Aborting runner." << std::endl;
+         return false;
+     }
++    std::cout << "CameraUSB initialized: " << m_device << " (" << m_type << ") "
++              << m_width << "x" << m_height << " @" << m_fps << "fps" << std::endl;
+ 
+     // reading_loop
+     std::vector<std::thread> threads;
+diff --git a/openpilot/tools/webcam/camera.h b/openpilot/tools/webcam/camera.h
+index d82b2b6..f65ff2a 100644
+--- a/openpilot/tools/webcam/camera.h
++++ b/openpilot/tools/webcam/camera.h
+@@ -109,6 +109,8 @@ public:
+   VisionStreamType get_stream_type() { return m_type_vision; }
+   int width() {return m_width;}
+   int height() {return m_height;}
++  int get_actual_width() const { return m_actual_width; }
++  int get_actual_height() const { return m_actual_height; }
+ 
+   bool init_cam();
+ 
+@@ -129,10 +131,17 @@ private:
+   VisionStreamType m_type_vision;  // VISION_STREAM_ROAD
+   int m_width;
+   int m_height;
++  int m_actual_width;
++  int m_actual_height;
+   int m_fps;
+   int m_fd;
+   std::string m_output_prefix;    // Path for recording videos.
+ 
++  // FPS accounting (matches the shipped binary's requested/actual reporting).
++  uint32_t m_fps_frame_count = 0;
++  uint64_t m_fps_last_time = 0;
++  uint32_t m_actual_fps = 0;
++
+   std::vector<void*> m_buffers;
+   std::vector<size_t> m_buffer_sizes;
+   std::vector<uint8_t> m_yuv_data;
+diff --git a/openpilot/tools/webcam/camerad.cc b/openpilot/tools/webcam/camerad.cc
+index e34ed41..76de47a 100644
+--- a/openpilot/tools/webcam/camerad.cc
++++ b/openpilot/tools/webcam/camerad.cc
+@@ -36,10 +36,19 @@ static bool dashcam_enabled() {
+   if (env != nullptr && env[0] != '\0') {
+     return parse_bool_value(env);
+   }
++  // DASHCAM_MODE 是随二进制使用的模式参数；非空且非 0 时开启录制。
++  const char* mode_env = std::getenv("DASHCAM_MODE");
++  if (mode_env != nullptr && mode_env[0] != '\0') {
++    return parse_bool_value(mode_env) || (std::string(mode_env) != "0");
++  }
+   const std::string param = Params().get("DashcamEnabled");
+   if (!param.empty()) {
+     return parse_bool_value(param);
+   }
++  const std::string mode_param = Params().get("DASHCAM_MODE");
++  if (!mode_param.empty()) {
++    return parse_bool_value(mode_param) || (mode_param != "0");
++  }
+   return false;
+ }
+ 
+@@ -99,6 +108,23 @@ std::string PATH_VIDEOS = detect_videos_path(); // Save record videos.
+ 
+ int mac();
+ 
++// 等待 modeld 订阅指定 VisionIPC 流；返回首次连上的时刻（ns），超时返回 0。
++// 对齐二进制的 connect_to_vipc_server(const std::string&, bool) 语义。
++static uint64_t connect_to_vipc_server(VisionIpcServer &server, VisionStreamType stream,
++                                       uint64_t wait_start_ns, uint64_t timeout_ns) {
++  if (server.has_subscribers(stream)) {
++    return wait_start_ns;
++  }
++  while (!server.has_subscribers(stream)) {
++    const uint64_t now = nanos_since_boot();
++    if (timeout_ns > 0 && now - wait_start_ns >= timeout_ns) {
++      return 0;
++    }
++    usleep(50000);
++  }
++  return nanos_since_boot();
++}
++
+ // 检查是否为视频设备文件
+ int is_video_device(const char *name) {
+     return strncmp(name, "video", 5) == 0;
+@@ -194,6 +220,12 @@ void camerad::camera_runner() {
+   }
+   vipc_server.start_listener();
+ 
++  // 有界等待首帧订阅者（二进制 connect_to_vipc_server 行为），10s 超时后继续空转等待。
++  if (!m_cameras.empty()) {
++    connect_to_vipc_server(vipc_server, m_cameras.front()->get_stream_type(),
++                           nanos_since_boot(), 10000000000ULL);
++  }
++
+   PubMaster pm({"roadCameraState", "wideRoadCameraState", "driverCameraState"});
+   SubMaster sm({"carState", "radarState", "controlsState"});
+   RateKeeper rk("roadCameraState", m_fps);
+@@ -202,6 +234,13 @@ void camerad::camera_runner() {
+   uint64_t last_wait_log_ns = 0;
+   uint64_t last_fps_log_ns = 0;
+   bool modeld_connected = false;
++
++  // Drop bookkeeping (matches the shipped binary's "skipping model eval. Dropped N frames").
++  // frame_id 每次循环 +1；若某轮没有连上 subscriber 而跳过发送，累计为 dropped。
++  uint32_t frames_total = 0;
++  uint32_t frames_dropped = 0;
++  uint32_t dropped_run = 0;
++  float frame_drop_perc = 0.0f;
+   std::cout << "[CAMERA-RUNNER] Started, controlling " << m_cameras.size() << " camera(s)" << std::endl;
+ 
+   while (!m_do_exit) {
+@@ -225,17 +264,24 @@ void camerad::camera_runner() {
+     }
+ 
+     const DashcamOverlayInfo overlay = read_dashcam_overlay(sm);
++    frames_total++;
+     bool all_connected = !m_cameras.empty();
+     for (camera *cam : m_cameras) {
+       const VisionStreamType stream = cam->get_stream_type();
+       if (!vipc_server.has_subscribers(stream)) {
+         all_connected = false;
++        dropped_run++;
++        frames_dropped++;
+         if (now - last_wait_log_ns >= 1000000000ULL) {
+           std::cout << "[CAMERA-RUNNER] Waiting for modeld to connect (stream=" << stream << ")" << std::endl;
+           last_wait_log_ns = now;
+         }
+         continue;
+       }
++      if (dropped_run > 0) {
++        std::cout << "skipping model eval. Dropped " << dropped_run << " frames" << std::endl;
++        dropped_run = 0;
++      }
+       cam->send_yuv(frame_id, vipc_server, pm,
+                     __dashcam_active ? __dashcam_recorder : nullptr,
+                     overlay, __use_wide_cam);
+@@ -247,7 +293,10 @@ void camerad::camera_runner() {
+ 
+     frame_id++;
+     if (now - last_fps_log_ns >= 1000000000ULL) {
+-      std::cout << "[FPS] frame_id=" << frame_id << std::endl;
++      frame_drop_perc = frames_total > 0
++        ? static_cast<float>(frames_dropped) * 100.0f / static_cast<float>(frames_total) : 0.0f;
++      std::cout << "[FPS] frame_id=" << frame_id
++                << " frameDropPerc=" << frame_drop_perc << "%" << std::endl;
+       last_fps_log_ns = now;
+     }
+     rk.keepTime();
+@@ -270,6 +319,10 @@ void camerad::run() {
+   const char* disable_road_env = getenv("DISABLE_ROAD");
+   const char* disable_wide_env = getenv("DISABLE_WIDE_ROAD");
+ 
++  // CameraYawTrimDeg: shipped-binary camera yaw trim parameter.
++  const std::string yaw_trim_str = Params().get("CameraYawTrimDeg");
++  const float camera_yaw_trim_deg = yaw_trim_str.empty() ? 0.0f : static_cast<float>(atof(yaw_trim_str.c_str()));
++
+   m_width = cam_width_env ? atoi(cam_width_env) : CAM_WIDTH;
+   m_height = cam_height_env ? atoi(cam_height_env) : CAM_HEIGHT;
+   m_fps = fps_env ? atoi(fps_env) : CAM_FPS;
+@@ -299,7 +352,8 @@ void camerad::run() {
+     std::cout << "[CAMERAD_DEBUG] road_source=" << road_source
+               << " road_device=" << device_path0
+               << " wide_device=" << (wide_enabled ? device_path1 : std::string("disabled"))
+-              << " fps=" << m_fps << std::endl;
++              << " fps=" << m_fps
++              << " yaw_trim_deg=" << camera_yaw_trim_deg << std::endl;
+   }
+ 
+   DashcamRecorder dashcam;
