@@ -347,7 +347,7 @@ void CH347LSM6::write_u8(uint8_t reg, uint8_t value) {
   };
 
   if (!stream_i2c_(fd_, 3, buf, 0, nullptr)) {
-    throw std::runtime_error("CH347 I2C write failed");
+    throw std::runtime_error("CH347 I2C block write address failed");
   }
 }
 
@@ -361,7 +361,7 @@ std::vector<uint8_t> CH347LSM6::read_block(uint8_t reg, int len) {
   std::vector<uint8_t> out(static_cast<size_t>(len));
   int ret_len = 0;
   if (!stream_i2c_ret_ack_(fd_, 2, write_buf, len, out.data(), &ret_len)) {
-    throw std::runtime_error("CH347 I2C read_block failed");
+    throw std::runtime_error("CH347 I2C block read data failed");
   }
   return out;
 }
@@ -980,6 +980,8 @@ static void sensor_read_loop(
   bool fresh_temperature = false;
   uint64_t last_log_t = 0;
   uint64_t last_stale_log_t = 0;
+  uint64_t last_loop_t = 0;
+  uint64_t last_wait_log_t = 0;
   float last_printed_acc[3] = {0};
   float last_printed_gyro[3] = {0};
 
@@ -1012,12 +1014,28 @@ static void sensor_read_loop(
   while (!do_exit && !switch_backend.load()) {
     rk.keepTime();
 
+    // 检测循环滞后（对齐二进制 "%s lagging by %.2f ms"）。
+    const uint64_t loop_now = nanos_since_boot();
+    if (last_loop_t != 0) {
+      const double interval_ms = static_cast<double>(loop_now - last_loop_t) / 1e6;
+      if (interval_ms > 20.0) {  // 期望 ~104Hz (~9.6ms)，超过 20ms 记为滞后
+        cloudlog_e(WARNING, "system/sensord/ch347t.cc", 0, "sensor_read_loop",
+                   "%s lagging by %.2f ms", backend_name.c_str(), interval_ms - 9.6);
+      }
+    }
+    last_loop_t = loop_now;
+
     bool fresh_acc = false;
     bool fresh_gyro = false;
 
     try {
       // 一次性读取 12 字节连续寄存器（0x22 OUTX_L_G 到 0x2D OUTZ_H_XL）
       auto b = sensor.read_block(0x22, 12);
+      if (b.size() < 12 && loop_now - last_wait_log_t > 1e9) {
+        cloudlog_e(INFO, "system/sensord/ch347t.cc", 0, "sensor_read_loop",
+                   "[%s] Waiting for sensor data...", backend_name.c_str());
+        last_wait_log_t = loop_now;
+      }
       if (b.size() >= 12) {
         // 真正的新帧到达后清零 stale 历史，reinit 成功本身不算恢复。
         stale_frames = 0;
@@ -1103,11 +1121,10 @@ static void sensor_read_loop(
         if (stale_log_t - last_stale_log_t > 1e9) {
           cloudlog_e(WARNING, "system/sensord/ch347t.cc", 0,
                      "sensor_read_loop",
-                     "%s: I2C error, stale %d/%d (errors %d)%s",
+                     "%s: I2C error, sending stale data (%d/%d)%s",
                      backend_name.c_str(),
                      stale_frames,
                      MAX_STALE_FRAMES,
-                     consecutive_errors,
                      stale_limit_reached ? ", publishing suppressed" : "");
           last_stale_log_t = stale_log_t;
         }
@@ -1282,9 +1299,9 @@ static void sensor_read_loop(
 
     if (now - last_log_t > print_interval) {
       if (cache.have_acc && cache.have_gyro) {
-        fprintf(stderr, "[ch347t] ACC: [%9.4f, %9.4f, %9.4f] m/s2\n",
-                out_acc[0], out_acc[1], out_acc[2]);
-        fprintf(stderr, "[ch347t] GYRO: [%9.5f, %9.5f, %9.5f] rad/s\n",
+        fprintf(stderr, "[%s] ACC: [%7.2f, %7.2f, %7.2f] m/s^2  GYRO: [%7.3f, %7.3f, %7.3f] rad/s\n",
+                backend_name.c_str(),
+                out_acc[0], out_acc[1], out_acc[2],
                 out_gyro[0], out_gyro[1], out_gyro[2]);
         fflush(stderr);
       }
@@ -1317,6 +1334,8 @@ static bool wait_for_ch347(std::string &dev_path, std::string &lib_path) {
                  "CH347 device detected after %ds", sec);
       return true;
     }
+    cloudlog_e(INFO, "system/sensord/ch347t.cc", 0, "wait_for_ch347",
+               "CH347 not responding, retry in %dms...", 1000);
     sleep(1);
   }
   return false;
@@ -1352,6 +1371,10 @@ int main(int argc, char **argv) {
     if (!have_ch347 && !have_i2c && !waited_for_ch347) {
       waited_for_ch347 = true;
       have_ch347 = wait_for_ch347(ch347_dev, ch347_lib);
+      if (!have_ch347) {
+        cloudlog_e(WARNING, "system/sensord/ch347t.cc", 0,
+                   "main", "CH347 not available after waiting");
+      }
     }
 
     if (have_ch347) {

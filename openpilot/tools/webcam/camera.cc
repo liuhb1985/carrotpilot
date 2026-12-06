@@ -94,6 +94,7 @@ int camera::open_camera(const char* device) {
     if (m_fd == -1) {
         std::cerr << "[CAMERA] Failed to open device: " << device
                   << " (errno=" << errno << ": " << strerror(errno) << ")" << std::endl;
+        std::cerr << "[WARN] Camera device not found, skipping: " << device << std::endl;
         return -1;
     }
     std::cout << "[CAMERA] Device: " << device << std::endl;
@@ -415,6 +416,10 @@ void camera::send_yuv(uint32_t frame_id, VisionIpcServer &vipc_server, PubMaster
                       DashcamRecorder *dashcam, const DashcamOverlayInfo &overlay,
                       bool use_wide_cam) {
   auto cur_yuv_buf = vipc_server.get_buffer(m_type_vision);
+  if (cur_yuv_buf == nullptr) {
+    std::cerr << "[SEND-YUV] Failed to get VIPC buffer for " << m_type << std::endl;
+    return;
+  }
   cur_yuv_buf->set_frame_id(frame_id);
 
   uint64_t timestamp_sof = m_frame_sof;
@@ -772,6 +777,7 @@ bool camera::init_cam() {
 
 bool camera::run() {
     if (!init_cam()) {
+        std::cerr << "[WARN] Failed to start camera: " << m_device << std::endl;
         std::cerr << "Camera initialization failed for " << m_device << ". Aborting runner." << std::endl;
         return false;
     }

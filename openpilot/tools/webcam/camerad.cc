@@ -243,8 +243,16 @@ void camerad::camera_runner() {
   float frame_drop_perc = 0.0f;
   std::cout << "[CAMERA-RUNNER] Started, controlling " << m_cameras.size() << " camera(s)" << std::endl;
 
+  uint64_t last_loop_ns = 0;
   while (!m_do_exit) {
     const uint64_t now = nanos_since_boot();
+    if (last_loop_ns != 0) {
+      const double loop_ms = static_cast<double>(now - last_loop_ns) / 1e6;
+      if (loop_ms > 100.0) {
+        std::cout << "camerad lagging by " << loop_ms << " ms" << std::endl;
+      }
+    }
+    last_loop_ns = now;
     if (now - __last_dashcam_check_ns >= 1000000000ULL) {
       const bool desired = dashcam_enabled();
       if (desired != __dashcam_active && __dashcam_recorder != nullptr) {
@@ -305,6 +313,10 @@ void camerad::camera_runner() {
 }
 
 void camerad::run() {
+  std::cout << "[INFO] Camerad started with "
+            << "road_camera=" << (getenv("ROAD_CAM") ? getenv("ROAD_CAM") : "")
+            << " wide_camera=" << (getenv("WIDE_CAM") ? getenv("WIDE_CAM") : "")
+            << std::endl;
   const char* road_cam = getenv("ROAD_CAM");
   const char* wide_cam = getenv("WIDE_CAM");
   const char* wide_path_env = getenv("WIDE_ROAD_CAM_PATH");
