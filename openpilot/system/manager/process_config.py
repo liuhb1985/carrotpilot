@@ -128,7 +128,7 @@ procs = [
 
   NativeProcess("camerad", "openpilot/system/camerad", ["./camerad"], driverview, enabled=not WEBCAM and not USBCAM),
   PythonProcess("webcamerad", "openpilot.tools.webcam.camerad", driverview, enabled=WEBCAM and not USBCAM),
-  # C++ 版 webcam camerad：优先运行功能完整的 cameradu；失败时回退源码编译的 camerad。
+  # C++ 版 webcam camerad：优先运行功能完整的 camerad 二进制；失败时回退源码编译的 camerad-src。
   NativeProcess("usbcamerad", "openpilot/tools/webcam", ["bash", "./camerad_wrapper.sh"], driverview, enabled=USBCAM and not WEBCAM),
   # USB 盲区摄像头采集 + YOLO 检测 + VisionIPC 推流（电子后视镜）
   NativeProcess("cam_blindspot", "camera", ["./cam_blindspot"], always_run, enabled=PC),
@@ -143,7 +143,7 @@ procs = [
   PythonProcess("dmonitoringmodeld", "openpilot.selfdrive.modeld.dmonitoringmodeld", enable_dm_model, enabled=(WEBCAM or not PC)),
   PythonProcess("sensord", "openpilot.system.sensord.sensord", only_onroad, enabled=not PC),
   # PC 上用 CH347 USB-I2C 转接板直读 LSM6DS3（加速度计 + 陀螺仪 + 温度）
-  # 由 launch_pc.sh 选择：优先 ch347t.cc 新编译的 ./ch347t，回退 ./ubunch347t
+  # 由 launch_pc.sh 选择：优先随仓库分发的 ./ch347t 二进制，回退 ch347t.cc 编译的 ./ch347t-src
   NativeProcess("sensord_ch347", "openpilot/system/sensord",
                 [os.getenv("SENSORD_CH347_BIN", "./ch347t")], always_run, enabled=PC),
   PythonProcess("ui", "openpilot.selfdrive.ui.ui", always_run, restart_if_crash=True),

@@ -2,8 +2,8 @@
 set -u
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
-PREFERRED="$DIR/cameradu"
-FALLBACK="$DIR/camerad"
+PREFERRED="$DIR/camerad"
+FALLBACK="$DIR/camerad-src"
 
 log() {
   echo "[webcam] $*" >&2
@@ -20,7 +20,7 @@ on_signal() {
 trap on_signal TERM INT
 
 if [ -x "$PREFERRED" ]; then
-  log "starting preferred webcam binary: cameradu"
+  log "starting preferred webcam binary: camerad"
   "$PREFERRED" "$@" &
   child_pid=$!
   wait "$child_pid"
@@ -29,13 +29,13 @@ if [ -x "$PREFERRED" ]; then
   if [ "$rc" -eq 0 ]; then
     exit 0
   fi
-  log "cameradu exited with status $rc; falling back to source-built camerad"
+  log "camerad exited with status $rc; falling back to source-built camerad-src"
 else
-  log "cameradu unavailable or not executable; using source-built camerad"
+  log "camerad unavailable or not executable; using source-built camerad-src"
 fi
 
 if [ -x "$FALLBACK" ]; then
-  log "starting fallback webcam binary: camerad"
+  log "starting fallback webcam binary: camerad-src"
   exec "$FALLBACK" "$@"
 fi
 

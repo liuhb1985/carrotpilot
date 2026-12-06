@@ -5,4 +5,6 @@ libs = [common, messaging, visionipc, "yuv", "jpeg", "avformat", "avcodec", "avu
 
 if arch == "x86_64":
   camera_obj = env.Object([ 'camera.cc', 'camerad.cc', 'dashcam_recorder.cc'])
-  env.Program('camerad', ['main.cc', camera_obj], LIBS=libs)
+  # 产物名 camerad-src：优先使用随仓库分发的 camerad 二进制，源码编译产物仅作回退，
+  # 避免 scons 编译覆盖已分发的二进制。
+  env.Program('camerad-src', ['main.cc', camera_obj], LIBS=libs)

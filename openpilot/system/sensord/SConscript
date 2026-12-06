@@ -1,7 +1,8 @@
 Import('env', 'arch', 'messaging', 'common')
 
 # ch347t.cc 依赖 linux/i2c-dev.h 与 PC 上的 USB-I2C 转接板，只在 PC Linux 上构建。
-# 默认产物名 ch347t；已有的 ubunch347t 仅作为未编译时的回退。
+# 产物名 ch347t-src：优先使用随仓库分发的 ch347t 二进制，源码编译产物仅作回退，
+# 避免 scons 编译覆盖已分发的二进制。
 if arch not in ('Darwin', 'larch64'):
   libs = [messaging, 'pthread', common, 'dl']
-  env.Program('ch347t', 'ch347t.cc', LIBS=libs)
+  env.Program('ch347t-src', 'ch347t.cc', LIBS=libs)

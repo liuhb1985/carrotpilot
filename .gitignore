@@ -37,15 +37,14 @@ __pycache__/
 *.so
 *.a
 # CH347T sensord：新编译产物不入库，历史回退二进制随仓库分发
-/openpilot/system/sensord/ch347t
-!/openpilot/system/sensord/ubunch347t
+# CH347 sensord：ch347t 为随仓库分发的二进制，ch347t-src 为源码编译产物（忽略）
+/openpilot/system/sensord/ch347t-src
 # CH347 厂商动态库随仓库分发，供 install_ch347.sh 按架构安装
 !third_party/ch347/lib/*/dynamic/libch347.so
 # libyuv 预编译静态库需要随仓库分发：部分构建机没有 cmake，无法本地生成
 !third_party/libyuv/*/lib/libyuv.a
-# webcam C++ 二进制：cameradu 为本地功能增强版，camerad 为源码编译产物
-/openpilot/tools/webcam/camerad
-/openpilot/tools/webcam/cameradu
+# webcam C++ 二进制：camerad 为随仓库分发的二进制，camerad-src 为源码编译产物（忽略）
+/openpilot/tools/webcam/camerad-src
 *.clb
 *.class
 *.pyxbldc
