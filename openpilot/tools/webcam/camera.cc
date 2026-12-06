@@ -10,6 +10,8 @@ extern "C" {
 #include <libavutil/dict.h>
 #include <immintrin.h>
 
+#include "common/params.h"
+
 #define COUNT_VIDEOS (60*7)
 
 
@@ -69,6 +71,7 @@ uint64_t camera::get_latest_sof() {
 
 camera::camera(const char* device, const char* type, int width, int height, int fps, const std::string& output_prefix)
       : m_device(device), m_type(type), m_width(width), m_height(height),
+      m_actual_width(width), m_actual_height(height),
       m_fps(fps), m_output_prefix(output_prefix), m_frame_sof(0), m_frame_eof(0),
       m_current_exposure(0) {
 
@@ -134,12 +137,15 @@ bool camera::set_camera_format(int fd, int width, int height, uint32_t pixel_for
         std::cerr << "[CAMERA] Device does not support MJPEG! Got: " << fourcc << std::endl;
         return false;
     }
-    if (format.fmt.pix.width != static_cast<uint32_t>(width) ||
-        format.fmt.pix.height != static_cast<uint32_t>(height)) {
-        std::cout << "[CAMERA] Resolution adjusted: " << format.fmt.pix.width
-                  << "x" << format.fmt.pix.height << std::endl;
-        m_width = format.fmt.pix.width;
-        m_height = format.fmt.pix.height;
+    m_actual_width = format.fmt.pix.width;
+    m_actual_height = format.fmt.pix.height;
+    if (m_actual_width != static_cast<uint32_t>(width) ||
+        m_actual_height != static_cast<uint32_t>(height)) {
+        std::cout << "[CAMERA] Resolution adjusted: " << m_actual_width
+                  << "x" << m_actual_height << std::endl;
+        // decode 使用 m_width/m_height，必须与 V4L2 协商结果一致
+        m_width = m_actual_width;
+        m_height = m_actual_height;
     }
     return true;
 }
@@ -170,26 +176,37 @@ bool camera::set_frame_rate(int fd, int fps) {
     return true;
 }
 
+static int read_param_int_or(const char* key, int fallback) {
+  const std::string v = Params().get(key);
+  if (v.empty()) return fallback;
+  char* end = nullptr;
+  long parsed = std::strtol(v.c_str(), &end, 10);
+  return (end && *end == '\0') ? static_cast<int>(parsed) : fallback;
+}
+
 bool camera::set_exposure(int fd, int value) {
+    // CameraDebugExpTime / CameraDebugExpGain: 0 (or unset) keeps the defaults.
+    const int exp_time = read_param_int_or("CameraDebugExpTime", value);
+    const int gain = read_param_int_or("CameraDebugExpGain", 64);
+
     v4l2_control ctrl = {};
     ctrl.id = V4L2_EXPOSURE_AUTO;
     ctrl.value = V4L2_EXPOSURE_MANUAL;
     if (ioctl(fd, VIDIOC_S_CTRL, &ctrl) == -1) {
-        std::cerr << "Failed to set exposure" << std::endl;
-//        return false;
+        std::cerr << "[CAMERA] Failed to set exposure" << std::endl;
     }
 
     ctrl.id = V4L2_CID_EXPOSURE_ABSOLUTE;
-    ctrl.value = value;
+    ctrl.value = exp_time;
     if (ioctl(fd, VIDIOC_S_CTRL, &ctrl) == -1){
-        std::cerr << "Failed to set exposure time" << std::endl;
+        std::cerr << "[CAMERA] Failed to set exposure time" << std::endl;
         return false;
     }
 
     ctrl.id = V4L2_CID_GAIN;
-    ctrl.value = 64;
+    ctrl.value = gain;
     if (ioctl(fd, VIDIOC_S_CTRL, &ctrl) == -1){
-        std::cerr << "Failed to set gain" << std::endl;
+        std::cerr << "[CAMERA] Failed to set gain" << std::endl;
         return false;
     }
 
@@ -360,6 +377,22 @@ void camera::reading_loop(int fd) {
                                 static_cast<const uint8_t*>(mjpeg_data) + mjpeg_size);
         }
         update_shared_frame(m_type_vision, frame_sof, frame_eof);
+
+        // FPS (requested/actual) accounting, matching the shipped binary.
+        m_fps_frame_count++;
+        const uint64_t fps_now = nanos_since_boot();
+        if (m_fps_last_time == 0) {
+            m_fps_last_time = fps_now;
+        }
+        const uint64_t fps_elapsed = fps_now - m_fps_last_time;
+        if (fps_elapsed >= 1000000000ULL) {
+            m_actual_fps = static_cast<uint32_t>(
+                (m_fps_frame_count * 1000000000ULL + fps_elapsed / 2) / fps_elapsed);
+            std::cout << "[FPS] " << m_type << " FPS (requested:" << m_fps
+                      << ", actual:" << m_actual_fps << ")" << std::endl;
+            m_fps_frame_count = 0;
+            m_fps_last_time = fps_now;
+        }
 
         auto tm = nanos_since_boot() - start;
         if (tm / (1000 * 1000) >= 1000) {
@@ -727,6 +760,13 @@ bool camera::init_cam() {
         return false;
     }
 
+    // 仅在显式配置 CameraDebugExpTime / CameraDebugExpGain 时覆盖曝光，
+    // 否则保留摄像头自动曝光，避免把曝光强制为 0。
+    if (!Params().get("CameraDebugExpTime").empty() ||
+        !Params().get("CameraDebugExpGain").empty()) {
+        set_exposure(fd, read_param_int_or("CameraDebugExpTime", 100));
+    }
+
     return true;
 }
 
@@ -735,6 +775,8 @@ bool camera::run() {
         std::cerr << "Camera initialization failed for " << m_device << ". Aborting runner." << std::endl;
         return false;
     }
+    std::cout << "CameraUSB initialized: " << m_device << " (" << m_type << ") "
+              << m_width << "x" << m_height << " @" << m_fps << "fps" << std::endl;
 
     // reading_loop
     std::vector<std::thread> threads;

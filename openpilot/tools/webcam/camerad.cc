@@ -36,9 +36,18 @@ static bool dashcam_enabled() {
   if (env != nullptr && env[0] != '\0') {
     return parse_bool_value(env);
   }
+  // DASHCAM_MODE 是随二进制使用的模式参数；非空且非 0 时开启录制。
+  const char* mode_env = std::getenv("DASHCAM_MODE");
+  if (mode_env != nullptr && mode_env[0] != '\0') {
+    return parse_bool_value(mode_env) || (std::string(mode_env) != "0");
+  }
   const std::string param = Params().get("DashcamEnabled");
   if (!param.empty()) {
     return parse_bool_value(param);
+  }
+  const std::string mode_param = Params().get("DASHCAM_MODE");
+  if (!mode_param.empty()) {
+    return parse_bool_value(mode_param) || (mode_param != "0");
   }
   return false;
 }
@@ -98,6 +107,23 @@ static std::string detect_videos_path() {
 std::string PATH_VIDEOS = detect_videos_path(); // Save record videos.
 
 int mac();
+
+// 等待 modeld 订阅指定 VisionIPC 流；返回首次连上的时刻（ns），超时返回 0。
+// 对齐二进制的 connect_to_vipc_server(const std::string&, bool) 语义。
+static uint64_t connect_to_vipc_server(VisionIpcServer &server, VisionStreamType stream,
+                                       uint64_t wait_start_ns, uint64_t timeout_ns) {
+  if (server.has_subscribers(stream)) {
+    return wait_start_ns;
+  }
+  while (!server.has_subscribers(stream)) {
+    const uint64_t now = nanos_since_boot();
+    if (timeout_ns > 0 && now - wait_start_ns >= timeout_ns) {
+      return 0;
+    }
+    usleep(50000);
+  }
+  return nanos_since_boot();
+}
 
 // 检查是否为视频设备文件
 int is_video_device(const char *name) {
@@ -194,6 +220,12 @@ void camerad::camera_runner() {
   }
   vipc_server.start_listener();
 
+  // 有界等待首帧订阅者（二进制 connect_to_vipc_server 行为），10s 超时后继续空转等待。
+  if (!m_cameras.empty()) {
+    connect_to_vipc_server(vipc_server, m_cameras.front()->get_stream_type(),
+                           nanos_since_boot(), 10000000000ULL);
+  }
+
   PubMaster pm({"roadCameraState", "wideRoadCameraState", "driverCameraState"});
   SubMaster sm({"carState", "radarState", "controlsState"});
   RateKeeper rk("roadCameraState", m_fps);
@@ -202,6 +234,13 @@ void camerad::camera_runner() {
   uint64_t last_wait_log_ns = 0;
   uint64_t last_fps_log_ns = 0;
   bool modeld_connected = false;
+
+  // Drop bookkeeping (matches the shipped binary's "skipping model eval. Dropped N frames").
+  // frame_id 每次循环 +1；若某轮没有连上 subscriber 而跳过发送，累计为 dropped。
+  uint32_t frames_total = 0;
+  uint32_t frames_dropped = 0;
+  uint32_t dropped_run = 0;
+  float frame_drop_perc = 0.0f;
   std::cout << "[CAMERA-RUNNER] Started, controlling " << m_cameras.size() << " camera(s)" << std::endl;
 
   while (!m_do_exit) {
@@ -225,16 +264,23 @@ void camerad::camera_runner() {
     }
 
     const DashcamOverlayInfo overlay = read_dashcam_overlay(sm);
+    frames_total++;
     bool all_connected = !m_cameras.empty();
     for (camera *cam : m_cameras) {
       const VisionStreamType stream = cam->get_stream_type();
       if (!vipc_server.has_subscribers(stream)) {
         all_connected = false;
+        dropped_run++;
+        frames_dropped++;
         if (now - last_wait_log_ns >= 1000000000ULL) {
           std::cout << "[CAMERA-RUNNER] Waiting for modeld to connect (stream=" << stream << ")" << std::endl;
           last_wait_log_ns = now;
         }
         continue;
+      }
+      if (dropped_run > 0) {
+        std::cout << "skipping model eval. Dropped " << dropped_run << " frames" << std::endl;
+        dropped_run = 0;
       }
       cam->send_yuv(frame_id, vipc_server, pm,
                     __dashcam_active ? __dashcam_recorder : nullptr,
@@ -247,7 +293,10 @@ void camerad::camera_runner() {
 
     frame_id++;
     if (now - last_fps_log_ns >= 1000000000ULL) {
-      std::cout << "[FPS] frame_id=" << frame_id << std::endl;
+      frame_drop_perc = frames_total > 0
+        ? static_cast<float>(frames_dropped) * 100.0f / static_cast<float>(frames_total) : 0.0f;
+      std::cout << "[FPS] frame_id=" << frame_id
+                << " frameDropPerc=" << frame_drop_perc << "%" << std::endl;
       last_fps_log_ns = now;
     }
     rk.keepTime();
@@ -269,6 +318,10 @@ void camerad::run() {
   const char* debug_env = getenv("CAMERAD_DEBUG");
   const char* disable_road_env = getenv("DISABLE_ROAD");
   const char* disable_wide_env = getenv("DISABLE_WIDE_ROAD");
+
+  // CameraYawTrimDeg: shipped-binary camera yaw trim parameter.
+  const std::string yaw_trim_str = Params().get("CameraYawTrimDeg");
+  const float camera_yaw_trim_deg = yaw_trim_str.empty() ? 0.0f : static_cast<float>(atof(yaw_trim_str.c_str()));
 
   m_width = cam_width_env ? atoi(cam_width_env) : CAM_WIDTH;
   m_height = cam_height_env ? atoi(cam_height_env) : CAM_HEIGHT;
@@ -299,7 +352,8 @@ void camerad::run() {
     std::cout << "[CAMERAD_DEBUG] road_source=" << road_source
               << " road_device=" << device_path0
               << " wide_device=" << (wide_enabled ? device_path1 : std::string("disabled"))
-              << " fps=" << m_fps << std::endl;
+              << " fps=" << m_fps
+              << " yaw_trim_deg=" << camera_yaw_trim_deg << std::endl;
   }
 
   DashcamRecorder dashcam;

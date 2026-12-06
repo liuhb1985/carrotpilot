@@ -109,6 +109,8 @@ public:
   VisionStreamType get_stream_type() { return m_type_vision; }
   int width() {return m_width;}
   int height() {return m_height;}
+  int get_actual_width() const { return m_actual_width; }
+  int get_actual_height() const { return m_actual_height; }
 
   bool init_cam();
 
@@ -129,9 +131,16 @@ private:
   VisionStreamType m_type_vision;  // VISION_STREAM_ROAD
   int m_width;
   int m_height;
+  int m_actual_width;
+  int m_actual_height;
   int m_fps;
   int m_fd;
   std::string m_output_prefix;    // Path for recording videos.
+
+  // FPS accounting (matches the shipped binary's requested/actual reporting).
+  uint32_t m_fps_frame_count = 0;
+  uint64_t m_fps_last_time = 0;
+  uint32_t m_actual_fps = 0;
 
   std::vector<void*> m_buffers;
   std::vector<size_t> m_buffer_sizes;
