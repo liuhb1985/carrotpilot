@@ -2,9 +2,8 @@
 #define CAMERAD_HHH_
 
 #include "common/util.h"
+#include "camera.h"
 #include <list>
-
-class camera;
 
 class camerad {
 protected:
@@ -14,7 +13,7 @@ public:
   void run();
 
 private:
-  std::list<camera *> m_cameras;
+  std::list<CameraConfig> m_camera_configs;
   ExitHandler m_do_exit;          // 退出标志
   int m_width = 1920;
   int m_height = 1080;

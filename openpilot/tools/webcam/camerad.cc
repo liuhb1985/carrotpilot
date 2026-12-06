@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <vector>
+#include <utility>
 
 #include <sys/stat.h>
 
@@ -215,14 +216,17 @@ const char *get_device(const char *addr, char *device)
 */
 void camerad::camera_runner() {
   VisionIpcServer vipc_server("camerad");
-  for (camera *cam : m_cameras) {
-    vipc_server.create_buffers(cam->get_stream_type(), 20, cam->width(), cam->height());
+  for (const CameraConfig& cfg : m_camera_configs) {
+    camera *cam = cfg.usb_camera.get();
+    if (cam != nullptr) {
+      vipc_server.create_buffers(cfg.stream_type, 20, cfg.width, cfg.height);
+    }
   }
   vipc_server.start_listener();
 
   // 有界等待首帧订阅者（二进制 connect_to_vipc_server 行为），10s 超时后继续空转等待。
-  if (!m_cameras.empty()) {
-    connect_to_vipc_server(vipc_server, m_cameras.front()->get_stream_type(),
+  if (!m_camera_configs.empty() && m_camera_configs.front().usb_camera != nullptr) {
+    connect_to_vipc_server(vipc_server, m_camera_configs.front().stream_type,
                            nanos_since_boot(), 10000000000ULL);
   }
 
@@ -241,7 +245,7 @@ void camerad::camera_runner() {
   uint32_t frames_dropped = 0;
   uint32_t dropped_run = 0;
   float frame_drop_perc = 0.0f;
-  std::cout << "[CAMERA-RUNNER] Started, controlling " << m_cameras.size() << " camera(s)" << std::endl;
+  std::cout << "[CAMERA-RUNNER] Started, controlling " << m_camera_configs.size() << " camera(s)" << std::endl;
 
   uint64_t last_loop_ns = 0;
   while (!m_do_exit) {
@@ -273,9 +277,14 @@ void camerad::camera_runner() {
 
     const DashcamOverlayInfo overlay = read_dashcam_overlay(sm);
     frames_total++;
-    bool all_connected = !m_cameras.empty();
-    for (camera *cam : m_cameras) {
-      const VisionStreamType stream = cam->get_stream_type();
+    bool all_connected = !m_camera_configs.empty();
+    for (const CameraConfig& cfg : m_camera_configs) {
+      camera *cam = cfg.usb_camera.get();
+      if (cam == nullptr) {
+        all_connected = false;
+        continue;
+      }
+      const VisionStreamType stream = cfg.stream_type;
       if (!vipc_server.has_subscribers(stream)) {
         all_connected = false;
         dropped_run++;
@@ -388,21 +397,41 @@ void camerad::run() {
   std::string output_prefix = (!dashcam_ready && legacy_saving_enabled())
     ? (videos_path ? videos_path : PATH_VIDEOS) : "";
   if (!disable_road) {
-    camera *cam_road = new camera(device_path0.c_str(), "roadCameraState", m_width, m_height, m_fps, output_prefix);
-    m_cameras.push_back(cam_road);
+    CameraConfig cfg;
+    cfg.msg_name = "roadCameraState";
+    cfg.stream_type = VISION_STREAM_ROAD;
+    cfg.cam_id = road_source;
+    cfg.device_path = device_path0;
+    cfg.width = m_width;
+    cfg.height = m_height;
+    cfg.framerate = m_fps;
+    cfg.usb_camera = std::make_unique<camera>(device_path0.c_str(), cfg.msg_name.c_str(),
+                                              m_width, m_height, m_fps, output_prefix);
+    m_camera_configs.push_back(std::move(cfg));
   }
 #endif
 
 #ifdef USE_WIDEROADCAMERASTATE
   // 只有在明确指定了 WIDE_CAM / WIDE_ROAD_CAM_PATH 时才启用广角相机，避免冲突和 ENOTTY 错误
   if (wide_enabled) {
-    camera *cam_wide = new camera(device_path1.c_str(), "wideRoadCameraState", m_width, m_height, m_fps, "");
-    m_cameras.push_back(cam_wide);
+    CameraConfig cfg;
+    cfg.msg_name = "wideRoadCameraState";
+    cfg.stream_type = VISION_STREAM_WIDE_ROAD;
+    cfg.cam_id = wide_source ? wide_source : "";
+    cfg.device_path = device_path1;
+    cfg.width = m_width;
+    cfg.height = m_height;
+    cfg.framerate = m_fps;
+    cfg.usb_camera = std::make_unique<camera>(device_path1.c_str(), cfg.msg_name.c_str(),
+                                              m_width, m_height, m_fps, "");
+    m_camera_configs.push_back(std::move(cfg));
   }
 #endif
 
-  for (camera *cam : m_cameras) {
-      cam->run();
+  for (const CameraConfig& cfg : m_camera_configs) {
+      if (cfg.usb_camera != nullptr) {
+        cfg.usb_camera->run();
+      }
   }
 
   std::thread th_cam(&camerad::camera_runner, this);

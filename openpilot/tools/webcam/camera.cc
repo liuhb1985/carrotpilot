@@ -9,6 +9,7 @@ extern "C" {
 
 #include <libavutil/dict.h>
 #include <immintrin.h>
+#include <cstdlib>
 
 #include "common/params.h"
 
@@ -39,34 +40,38 @@ bool decode_mjpeg_to_nv12(const void* mjpeg_data, size_t mjpeg_size,
 
 }  // namespace
 
-std::map<VisionStreamType, FrameInfo> camera::m_shared_frame_info;
-std::mutex camera::m_shared_frame_mutex;
-std::condition_variable camera::m_frame_ready_cv;
-
-void camera::update_shared_frame(VisionStreamType type, uint64_t timestamp_sof, uint64_t timestamp_eof) {
-  std::lock_guard<std::mutex> lock(m_shared_frame_mutex);
-  FrameInfo& info = m_shared_frame_info[type];
-  info.timestamp_sof = timestamp_sof;
-  info.timestamp_eof = timestamp_eof;
-  info.ready = true;
-  m_frame_ready_cv.notify_all();
-}
-
-bool camera::get_shared_frame(VisionStreamType type, uint64_t& timestamp_sof, uint64_t& timestamp_eof) {
-  std::lock_guard<std::mutex> lock(m_shared_frame_mutex);
-  auto it = m_shared_frame_info.find(type);
-  if (it == m_shared_frame_info.end() || !it->second.ready) {
-    return false;
-  }
-  timestamp_sof = it->second.timestamp_sof;
-  timestamp_eof = it->second.timestamp_eof;
-  return true;
-}
+CameraConfig::~CameraConfig() = default;
 
 uint64_t camera::get_latest_sof() {
-  uint64_t sof = 0;
-  uint64_t eof = 0;
-  return get_shared_frame(m_type_vision, sof, eof) ? sof : m_frame_sof;
+  std::lock_guard<std::mutex> lk(m_mutex);
+  if (!m_slots.empty()) {
+    const size_t latest = (m_producer_idx + m_slots.size() - 1) % m_slots.size();
+    if (m_slots[latest].sof != 0) {
+      return m_slots[latest].sof;
+    }
+  }
+  return m_frame_sof;
+}
+
+bool camera::consume_frame(FrameSlot& out) {
+  std::lock_guard<std::mutex> lk(m_mutex);
+  if (m_slots.empty()) {
+    return false;
+  }
+  if (m_producer_idx != m_consumer_idx) {
+    out = m_slots[m_consumer_idx];
+    m_last_frame = out;
+    m_consumer_idx = (m_consumer_idx + 1) % m_slots.size();
+    return true;
+  }
+  // Runner and capture run at the same nominal rate. When no new capture has
+  // landed yet, republish the last frame with its original SOF/EOF instead of
+  // leaving a frame_id gap (a gap would mark cameraOdometry invalid).
+  if (m_last_frame.yuv.empty()) {
+    return false;
+  }
+  out = m_last_frame;
+  return true;
 }
 
 camera::camera(const char* device, const char* type, int width, int height, int fps, const std::string& output_prefix)
@@ -74,6 +79,16 @@ camera::camera(const char* device, const char* type, int width, int height, int 
       m_actual_width(width), m_actual_height(height),
       m_fps(fps), m_output_prefix(output_prefix), m_frame_sof(0), m_frame_eof(0),
       m_current_exposure(0) {
+
+    // Binary keeps the mmap buffer count in CameraUSB::m_buf_count; expose it
+    // here as CAMERA_BUFFER_COUNT (2..16) for USB camera tuning.
+    const char* buf_env = std::getenv("CAMERA_BUFFER_COUNT");
+    if (buf_env != nullptr && buf_env[0] != '\0') {
+      const int requested = std::atoi(buf_env);
+      if (requested >= 2 && requested <= 16) {
+        m_buf_count = requested;
+      }
+    }
 
     if (m_type == "roadCameraState") {
         m_type_vision = VISION_STREAM_ROAD;
@@ -105,7 +120,8 @@ int camera::open_camera(const char* device) {
         close_camera();
         return -1;
     }
-    if (!(cap.capabilities & V4L2_CAP_VIDEO_CAPTURE)) {
+    if (!(cap.capabilities & V4L2_CAP_VIDEO_CAPTURE) &&
+        !(cap.capabilities & V4L2_CAP_VIDEO_CAPTURE_MPLANE)) {
         std::cerr << "[CAMERA] Device does not support video capture" << std::endl;
         close_camera();
         return -1;
@@ -116,30 +132,56 @@ int camera::open_camera(const char* device) {
         return -1;
     }
 
+    m_v4l2_buf_type = (cap.capabilities & V4L2_CAP_VIDEO_CAPTURE_MPLANE)
+      ? V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE : V4L2_BUF_TYPE_VIDEO_CAPTURE;
+
     return m_fd;
 }
 
 // set camera format
 bool camera::set_camera_format(int fd, int width, int height, uint32_t pixel_format) {
     v4l2_format format = {};
-    format.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-    format.fmt.pix.width = width;
-    format.fmt.pix.height = height;
-    format.fmt.pix.pixelformat = pixel_format;
-    format.fmt.pix.field = V4L2_FIELD_ANY;
+    format.type = m_v4l2_buf_type;
+
+    if (is_mplane()) {
+        format.fmt.pix_mp.width = width;
+        format.fmt.pix_mp.height = height;
+        format.fmt.pix_mp.pixelformat = pixel_format;
+        format.fmt.pix_mp.field = V4L2_FIELD_ANY;
+        format.fmt.pix_mp.num_planes = 1;
+    } else {
+        format.fmt.pix.width = width;
+        format.fmt.pix.height = height;
+        format.fmt.pix.pixelformat = pixel_format;
+        format.fmt.pix.field = V4L2_FIELD_ANY;
+    }
 
     if (ioctl(fd, VIDIOC_S_FMT, &format) == -1) {
         std::cerr << "[CAMERA] VIDIOC_S_FMT failed: " << strerror(errno) << std::endl;
         return false;
     }
-    if (format.fmt.pix.pixelformat != pixel_format) {
+
+    uint32_t actual_pixelformat = pixel_format;
+    if (is_mplane()) {
+        actual_pixelformat = format.fmt.pix_mp.pixelformat;
+        m_actual_width = format.fmt.pix_mp.width;
+        m_actual_height = format.fmt.pix_mp.height;
+        m_plane_sizes.resize(format.fmt.pix_mp.num_planes);
+        for (uint32_t i = 0; i < format.fmt.pix_mp.num_planes; ++i) {
+            m_plane_sizes[i] = format.fmt.pix_mp.plane_fmt[i].sizeimage;
+        }
+    } else {
+        actual_pixelformat = format.fmt.pix.pixelformat;
+        m_actual_width = format.fmt.pix.width;
+        m_actual_height = format.fmt.pix.height;
+    }
+
+    if (actual_pixelformat != pixel_format) {
         char fourcc[5] = {};
-        memcpy(fourcc, &format.fmt.pix.pixelformat, 4);
+        memcpy(fourcc, &actual_pixelformat, 4);
         std::cerr << "[CAMERA] Device does not support MJPEG! Got: " << fourcc << std::endl;
         return false;
     }
-    m_actual_width = format.fmt.pix.width;
-    m_actual_height = format.fmt.pix.height;
     if (m_actual_width != static_cast<uint32_t>(width) ||
         m_actual_height != static_cast<uint32_t>(height)) {
         std::cout << "[CAMERA] Resolution adjusted: " << m_actual_width
@@ -154,7 +196,7 @@ bool camera::set_camera_format(int fd, int width, int height, uint32_t pixel_for
 // set fps
 bool camera::set_frame_rate(int fd, int fps) {
     v4l2_streamparm parm = {};
-    parm.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    parm.type = m_v4l2_buf_type;
     if (ioctl(fd, VIDIOC_G_PARM, &parm) == -1) {
         std::cerr << "Failed to get param" << std::endl;
         return false;
@@ -216,63 +258,98 @@ bool camera::set_exposure(int fd, int value) {
 
 // init buffer
 bool camera::init_buffer(int fd) {
-    if (!init_mmap(fd, m_buffers, m_buffer_sizes)) {
+    if (!request_buffers(fd) || !map_and_queue_buffers(fd)) {
         close(fd);
         return false;
     }
     return true;
 }
 
-// init mmap
-bool camera::init_mmap(int fd, std::vector<void*>& buffers, std::vector<size_t>& buffer_sizes) {
+bool camera::request_buffers(int fd) {
     v4l2_requestbuffers req = {};
-    req.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    req.type = m_v4l2_buf_type;
     req.memory = V4L2_MEMORY_MMAP;
-    req.count = 4;
+    req.count = static_cast<uint32_t>(m_buf_count);
 
     if (ioctl(fd, VIDIOC_REQBUFS, &req) == -1) {
         std::cerr << "[CAMERA] VIDIOC_REQBUFS failed: " << strerror(errno) << std::endl;
         return false;
     }
+    m_buf_count = static_cast<int>(req.count);
+    std::cout << "[CAMERA] V4L2 buffers allocated: " << m_buf_count << std::endl;
+    return true;
+}
 
-    buffers.resize(req.count);
-    buffer_sizes.resize(req.count);
+bool camera::map_and_queue_buffers(int fd) {
+    m_buffers.clear();
+    m_buffer_sizes.clear();
+    m_plane_sizes.clear();
+    m_mmap_plane_lengths.clear();
 
-    for (size_t i = 0; i < req.count; ++i) {
+    for (int i = 0; i < m_buf_count; ++i) {
         v4l2_buffer buf = {};
-        buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+        buf.type = m_v4l2_buf_type;
         buf.memory = V4L2_MEMORY_MMAP;
-        buf.index = i;
+        buf.index = static_cast<uint32_t>(i);
+
+        std::vector<v4l2_plane> planes;
+        if (is_mplane()) {
+            planes.resize(VIDEO_MAX_PLANES);
+            buf.m.planes = planes.data();
+            buf.length = VIDEO_MAX_PLANES;
+        }
 
         if (ioctl(fd, VIDIOC_QUERYBUF, &buf) == -1) {
             std::cerr << "[CAMERA] VIDIOC_QUERYBUF failed for buf " << i << std::endl;
             return false;
         }
 
-        buffers[i] = mmap(NULL, buf.length, PROT_READ | PROT_WRITE, MAP_SHARED, fd, buf.m.offset);
-        if (buffers[i] == MAP_FAILED) {
-            std::cerr << "[CAMERA] mmap failed for buf " << i << std::endl;
-            return false;
+        if (is_mplane()) {
+            for (uint32_t plane = 0; plane < buf.length; ++plane) {
+                if (planes[plane].length == 0) {
+                    continue;
+                }
+                void* addr = mmap(nullptr, planes[plane].length, PROT_READ | PROT_WRITE,
+                                  MAP_SHARED, fd, planes[plane].m.mem_offset);
+                if (addr == MAP_FAILED) {
+                    std::cerr << "[CAMERA] mmap failed for buf " << i << " plane " << plane << std::endl;
+                    return false;
+                }
+                m_buffers.push_back(addr);
+                m_mmap_plane_lengths.push_back(planes[plane].length);
+                m_plane_sizes.push_back(planes[plane].length);
+            }
+        } else {
+            void* addr = mmap(nullptr, buf.length, PROT_READ | PROT_WRITE, MAP_SHARED, fd, buf.m.offset);
+            if (addr == MAP_FAILED) {
+                std::cerr << "[CAMERA] mmap failed for buf " << i << std::endl;
+                return false;
+            }
+            m_buffers.push_back(addr);
+            m_buffer_sizes.push_back(buf.length);
         }
-        buffer_sizes[i] = buf.length;
-    }
-    std::cout << "[CAMERA] V4L2 buffers allocated: " << req.count << std::endl;
-    return true;
-}
 
-// start capture
-bool camera::start_capture(int fd) {
-    for (size_t i = 0; i < 4; ++i) {
-        v4l2_buffer buf = {};
-        buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-        buf.memory = V4L2_MEMORY_MMAP;
-        buf.index = i;
         if (ioctl(fd, VIDIOC_QBUF, &buf) == -1) {
             std::cerr << "[CAMERA] VIDIOC_QBUF failed for buf " << i << std::endl;
             return false;
         }
     }
-    v4l2_buf_type type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    return true;
+}
+
+// init mmap kept for source compatibility; delegates to the binary-style path.
+bool camera::init_mmap(int fd, std::vector<void*>& buffers, std::vector<size_t>& buffer_sizes) {
+    if (!request_buffers(fd) || !map_and_queue_buffers(fd)) {
+        return false;
+    }
+    buffers = m_buffers;
+    buffer_sizes = m_buffer_sizes;
+    return true;
+}
+
+// start capture
+bool camera::start_capture(int fd) {
+    v4l2_buf_type type = m_v4l2_buf_type;
     if (ioctl(fd, VIDIOC_STREAMON, &type) == -1) {
         std::cerr << "[CAMERA] VIDIOC_STREAMON failed: " << strerror(errno) << std::endl;
         return false;
@@ -298,8 +375,15 @@ bool camera::read_frame(std::vector<void*>& buffers, std::vector<size_t>& buffer
     }
 
     v4l2_buffer buf = {};
-    buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    buf.type = m_v4l2_buf_type;
     buf.memory = V4L2_MEMORY_MMAP;
+    std::vector<v4l2_plane> planes;
+    if (is_mplane()) {
+        planes.resize(VIDEO_MAX_PLANES);
+        buf.m.planes = planes.data();
+        buf.length = VIDEO_MAX_PLANES;
+    }
+
     if (ioctl(m_fd, VIDIOC_DQBUF, &buf) == -1) {
         static int err_count = 0;
         if (err_count++ % 60 == 0) {
@@ -308,8 +392,33 @@ bool camera::read_frame(std::vector<void*>& buffers, std::vector<size_t>& buffer
         usleep(10000);
         return false;
     }
-    out_data = buffers[buf.index];
-    out_size = buf.bytesused;
+
+    const uint32_t index = buf.index;
+    if (is_mplane()) {
+        // MJPEG multi-plane devices keep the compressed frame in plane 0.
+        // The mmap list is flat across buffers/planes; use the same plane
+        // layout that map_and_queue_buffers recorded.
+        const size_t planes_per_buf = m_buf_count > 0 ? m_buffers.size() / m_buf_count : 1;
+        const size_t slot = static_cast<size_t>(index) * planes_per_buf;
+        if (slot >= m_buffers.size() || planes[0].bytesused == 0) {
+            if (ioctl(m_fd, VIDIOC_QBUF, &buf) == -1) {
+                std::cerr << "[READING-LOOP] VIDIOC_QBUF failed: " << strerror(errno) << std::endl;
+            }
+            return false;
+        }
+        out_data = m_buffers[slot];
+        out_size = planes[0].bytesused;
+    } else {
+        if (index >= buffers.size()) {
+            if (ioctl(m_fd, VIDIOC_QBUF, &buf) == -1) {
+                std::cerr << "[READING-LOOP] VIDIOC_QBUF failed: " << strerror(errno) << std::endl;
+            }
+            return false;
+        }
+        out_data = buffers[index];
+        out_size = buf.bytesused;
+    }
+
     if (ioctl(m_fd, VIDIOC_QBUF, &buf) == -1) {
         std::cerr << "[READING-LOOP] VIDIOC_QBUF failed: " << strerror(errno) << std::endl;
         return false;
@@ -369,16 +478,31 @@ void camera::reading_loop(int fd) {
         {
             std::lock_guard<std::mutex> lk(m_mutex);
             m_frame_sof = frame_sof;
+            m_frame_eof = frame_eof;
             if (nv12_data.size() != m_yuv_data.size()) {
                 m_yuv_data.resize(nv12_data.size());
             }
             memcpy(m_yuv_data.data(), nv12_data.data(), nv12_data.size());
-            m_frame_eof = frame_eof;
             m_mjpeg_data.assign(static_cast<const uint8_t*>(mjpeg_data),
                                 static_cast<const uint8_t*>(mjpeg_data) + mjpeg_size);
-        }
-        update_shared_frame(m_type_vision, frame_sof, frame_eof);
 
+            // Store yuv + mjpeg + sof + eof as one frame, matching the
+            // shipped binary's FrameSlot ring. If the consumer has not read
+            // the oldest slot, drop it and reuse it rather than blocking.
+            if (m_slots.empty()) {
+                continue;
+            }
+            FrameSlot& slot = m_slots[m_producer_idx];
+            slot.yuv = nv12_data;
+            slot.mjpeg.assign(static_cast<const uint8_t*>(mjpeg_data),
+                              static_cast<const uint8_t*>(mjpeg_data) + mjpeg_size);
+            slot.sof = frame_sof;
+            slot.eof = frame_eof;
+            m_producer_idx = (m_producer_idx + 1) % m_slots.size();
+            if (m_producer_idx == m_consumer_idx) {
+                m_consumer_idx = (m_consumer_idx + 1) % m_slots.size();
+            }
+        }
         // FPS (requested/actual) accounting, matching the shipped binary.
         m_fps_frame_count++;
         const uint64_t fps_now = nanos_since_boot();
@@ -415,6 +539,17 @@ void camera::reading_loop(int fd) {
 void camera::send_yuv(uint32_t frame_id, VisionIpcServer &vipc_server, PubMaster &pm,
                       DashcamRecorder *dashcam, const DashcamOverlayInfo &overlay,
                       bool use_wide_cam) {
+  FrameSlot frame;
+  if (!consume_frame(frame) || frame.yuv.empty()) {
+    // No capture has completed yet; nothing can be published with a valid
+    // SOF/EOF pair.
+    static int count_err = 0;
+    if (++count_err <= 30) {
+      std::cerr << "[SEND-YUV] No new frame for " << m_type << std::endl;
+    }
+    return;
+  }
+
   auto cur_yuv_buf = vipc_server.get_buffer(m_type_vision);
   if (cur_yuv_buf == nullptr) {
     std::cerr << "[SEND-YUV] Failed to get VIPC buffer for " << m_type << std::endl;
@@ -422,34 +557,15 @@ void camera::send_yuv(uint32_t frame_id, VisionIpcServer &vipc_server, PubMaster
   }
   cur_yuv_buf->set_frame_id(frame_id);
 
-  uint64_t timestamp_sof = m_frame_sof;
-  uint64_t timestamp_eof = m_frame_eof;
-  uint64_t shared_sof = 0;
-  uint64_t shared_eof = 0;
-  if (get_shared_frame(m_type_vision, shared_sof, shared_eof)) {
-    timestamp_sof = shared_sof;
-    timestamp_eof = shared_eof;
-  }
+  const uint64_t timestamp_sof = frame.sof;
+  const uint64_t timestamp_eof = frame.eof;
+  memcpy(cur_yuv_buf->addr, frame.yuv.data(), frame.yuv.size());
 
-  {
-    static int count_err = 0;
-    std::lock_guard<std::mutex> lk(m_mutex);
-    if (!m_yuv_data.empty()) {
-        memcpy(cur_yuv_buf->addr, m_yuv_data.data(), m_yuv_data.size());
-        const bool dashcam_source = use_wide_cam
-          ? (m_type_vision == VISION_STREAM_WIDE_ROAD)
-          : (m_type_vision == VISION_STREAM_ROAD);
-        if (dashcam != nullptr && dashcam_source && !m_mjpeg_data.empty()) {
-          dashcam->write_frame(m_mjpeg_data.data(), m_mjpeg_data.size(), timestamp_sof, overlay);
-        }
-        count_err = 0;
-    } else {
-        std::cerr << "Error: send_yuv, m_yuv_data.empty() " << m_type << std::endl;
-        count_err++;
-        if (count_err > 30)
-          exit(-2);
-        return;
-    }
+  const bool dashcam_source = use_wide_cam
+    ? (m_type_vision == VISION_STREAM_WIDE_ROAD)
+    : (m_type_vision == VISION_STREAM_ROAD);
+  if (dashcam != nullptr && dashcam_source && !frame.mjpeg.empty()) {
+    dashcam->write_frame(frame.mjpeg.data(), frame.mjpeg.size(), timestamp_sof, overlay);
   }
 
   VisionIpcBufExtra extra = {frame_id, timestamp_sof, timestamp_eof};
@@ -723,17 +839,21 @@ void camera::saving_loop() {
 void camera::close_camera() {
     if (m_fd < 0) return;
 
-    v4l2_buf_type type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    v4l2_buf_type type = m_v4l2_buf_type;
     if (ioctl(m_fd, VIDIOC_STREAMOFF, &type) == -1) {
         std::cerr << "[CAMERA] VIDIOC_STREAMOFF failed: " << strerror(errno) << std::endl;
     } else {
         std::cout << "[CAMERA] Stream OFF" << std::endl;
     }
     for (size_t i = 0; i < m_buffers.size(); ++i) {
-        munmap(m_buffers[i], m_buffer_sizes[i]);
+        const size_t length = i < m_mmap_plane_lengths.size()
+          ? m_mmap_plane_lengths[i] : m_buffer_sizes[i];
+        munmap(m_buffers[i], length);
     }
     m_buffers.clear();
     m_buffer_sizes.clear();
+    m_mmap_plane_lengths.clear();
+    m_plane_sizes.clear();
 
     close(m_fd);
     m_fd = -1;
@@ -763,6 +883,14 @@ bool camera::init_cam() {
     if (!start_capture(fd)) {
         close_camera();
         return false;
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(m_mutex);
+        m_slots.assign(m_buf_count, FrameSlot());
+        m_last_frame = FrameSlot();
+        m_producer_idx = 0;
+        m_consumer_idx = 0;
     }
 
     // 仅在显式配置 CameraDebugExpTime / CameraDebugExpGain 时覆盖曝光，

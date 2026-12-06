@@ -17,8 +17,7 @@
 #include <algorithm>
 #include <queue>
 #include <mutex>
-#include <map>
-#include <condition_variable>
+#include <memory>
 
 #include <assert.h>
 #include "libyuv.h"
@@ -61,10 +60,31 @@ private:
     mutable std::mutex mutex_;
 };
 
-struct FrameInfo {
-    uint64_t timestamp_sof;
-    uint64_t timestamp_eof;
-    bool ready;
+// Mirrors the shipped binary's CameraUSB::FrameSlot: decoded YUV, original
+// MJPEG and both timestamps are stored together so send_yuv never pairs a
+// frame id with timestamps from a different capture.
+struct FrameSlot {
+    std::vector<uint8_t> yuv;
+    std::vector<uint8_t> mjpeg;
+    uint64_t sof = 0;
+    uint64_t eof = 0;
+};
+
+class camera;
+
+// Mirrors the shipped binary's CameraConfig DWARF layout.
+struct CameraConfig {
+    std::string msg_name;
+    VisionStreamType stream_type = VISION_STREAM_ROAD;
+    std::string cam_id;
+    std::string device_path;
+    int width = 0;
+    int height = 0;
+    int framerate = 0;
+    int actual_width = 0;
+    int actual_height = 0;
+    std::unique_ptr<camera> usb_camera;
+    ~CameraConfig();
 };
 
 class camera {
@@ -86,6 +106,9 @@ protected:
   bool init_buffer(int fd);
 
   bool init_mmap(int fd, std::vector<void*>& buffers, std::vector<size_t>& buffer_sizes);
+  bool request_buffers(int fd);
+  bool map_and_queue_buffers(int fd);
+  bool is_mplane() const { return m_v4l2_buf_type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE; }
 
   bool start_capture(int fd);
 
@@ -101,8 +124,8 @@ private:
 
   void adjust_exposure(int fd, int min, int max);
 
-  static void update_shared_frame(VisionStreamType type, uint64_t timestamp_sof, uint64_t timestamp_eof);
-  static bool get_shared_frame(VisionStreamType type, uint64_t& timestamp_sof, uint64_t& timestamp_eof);
+  // Consume the oldest captured frame (yuv + mjpeg + sof + eof as one unit).
+  bool consume_frame(FrameSlot& out);
 
 public:
   std::string get_vision_type () { return m_type; }
@@ -142,16 +165,25 @@ private:
   uint64_t m_fps_last_time = 0;
   uint32_t m_actual_fps = 0;
 
+  // V4L2 buffer bookkeeping. The shipped binary keeps the same members and
+  // switches between single-plane and multi-plane capture at runtime.
+  int m_buf_count = 4;
+  v4l2_buf_type m_v4l2_buf_type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
   std::vector<void*> m_buffers;
   std::vector<size_t> m_buffer_sizes;
+  std::vector<size_t> m_plane_sizes;
+  std::vector<size_t> m_mmap_plane_lengths;
+
+  // Atomic capture slots (binary: CameraUSB::m_slots/producer/consumer).
+  std::vector<FrameSlot> m_slots;
+  FrameSlot m_last_frame;
+  size_t m_producer_idx = 0;
+  size_t m_consumer_idx = 0;
+
   std::vector<uint8_t> m_yuv_data;
   std::vector<uint8_t> m_mjpeg_data;
   uint64_t m_frame_sof;
   uint64_t m_frame_eof;
-
-  static std::map<VisionStreamType, FrameInfo> m_shared_frame_info;
-  static std::mutex m_shared_frame_mutex;
-  static std::condition_variable m_frame_ready_cv; // sync read
 
   FrameQueue m_frame_queue;       // queue for recording.
   std::mutex m_mutex;
