@@ -433,7 +433,7 @@ void camera::reading_loop(int fd) {
     auto start = nanos_since_boot();
     int count_empty = 0;
     int consecutive_failures = 0;
-    std::cout << "[READING-LOOP] Started for " << m_type << std::endl;
+    std::cout << "[INFO] Starting reading_loop for " << m_type << std::endl;
 
     m_yuv_data.resize(static_cast<size_t>(m_width) * m_height * 3 / 2);
     std::vector<uint8_t> nv12_data;
@@ -905,8 +905,8 @@ bool camera::init_cam() {
 
 bool camera::run() {
     if (!init_cam()) {
-        std::cerr << "[WARN] Failed to start camera: " << m_device << std::endl;
-        std::cerr << "Camera initialization failed for " << m_device << ". Aborting runner." << std::endl;
+        std::cerr << "[WARN] Failed to initialize camera: " << m_device << std::endl;
+        std::cerr << "No camera threads started, aborting" << std::endl;
         return false;
     }
     std::cout << "CameraUSB initialized: " << m_device << " (" << m_type << ") "
@@ -922,6 +922,7 @@ bool camera::run() {
       t.detach();
     }
 
+    std::cout << "[OK] Camera ready: " << m_type << std::endl;
     return true;
 }
 

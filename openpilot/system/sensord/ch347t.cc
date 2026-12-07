@@ -715,6 +715,9 @@ static int detect_imu_i2c_bus(uint8_t &addr, bool *found = nullptr) {
     }
 
     ::close(fd);
+    cloudlog_e(WARNING, "system/sensord/ch347t.cc", 0,
+               "detect_imu_i2c_bus",
+               "LSM6DS3 not found on bus %d", bus);
   }
 
   addr = LSM6_ADDR_A;
@@ -1395,7 +1398,7 @@ int main(int argc, char **argv) {
           loop_completed = true;
         } catch (const std::exception &e) {
           cloudlog_e(ERROR, "system/sensord/ch347t.cc", 0,
-                     "main", "CH347 backend failed: %s", e.what());
+                     "main", "%s: open/init failed: %s", "CH347", e.what());
         }
         dlclose(handle);
       }
@@ -1448,7 +1451,7 @@ int main(int argc, char **argv) {
       loop_completed = true;
     } catch (const std::exception &e) {
       cloudlog_e(ERROR, "system/sensord/ch347t.cc", 0,
-                 "main", "I2C backend failed: %s", e.what());
+                 "main", "%s: open/init failed: %s", "I2C", e.what());
     }
 
     checker_stop.store(true);

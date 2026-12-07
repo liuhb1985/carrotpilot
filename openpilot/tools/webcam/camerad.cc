@@ -331,7 +331,9 @@ void camerad::run() {
   const char* wide_path_env = getenv("WIDE_ROAD_CAM_PATH");
   const char* cam_width_env = getenv("CAM_WIDTH");
   const char* cam_height_env = getenv("CAM_HEIGHT");
-  const char* fps_env = getenv("ROAD_CAM_FRAMERATE");
+  // 二进制同时识别 CAMERA_FRAME_RATE 与 ROAD_CAM_FRAMERATE，优先前者。
+  const char* fps_env = getenv("CAMERA_FRAME_RATE");
+  if (!fps_env || fps_env[0] == '\0') fps_env = getenv("ROAD_CAM_FRAMERATE");
   const char* storage_env = getenv("DASHCAM_MAX_STORAGE_GB");
   const char* segment_env = getenv("DASHCAM_SEGMENT_SEC");
   const char* pci_path = getenv("PCI_PATH");
@@ -370,7 +372,8 @@ void camerad::run() {
   __use_wide_cam = wide_enabled && dashcam_prefer_wide();
 
   if (debug_env && parse_bool_value(debug_env)) {
-    std::cout << "[CAMERAD_DEBUG] road_source=" << road_source
+    std::cout << "[DEBUG] Camerad debug mode enabled" << std::endl;
+    std::cout << "[INFO] Camera path mode: road_source=" << road_source
               << " road_device=" << device_path0
               << " wide_device=" << (wide_enabled ? device_path1 : std::string("disabled"))
               << " fps=" << m_fps
@@ -437,6 +440,7 @@ void camerad::run() {
   std::thread th_cam(&camerad::camera_runner, this);
   th_cam.join();
   __dashcam_recorder = nullptr;
+  std::cout << "[INFO] All threads exited" << std::endl;
 }
 
 /*
