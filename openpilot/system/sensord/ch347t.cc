@@ -1417,7 +1417,7 @@ int main(int argc, char **argv) {
 
     if (!have_i2c) {
       cloudlog_e(WARNING, "system/sensord/ch347t.cc", 0,
-                 "main", "CH347 not available and no IMU on I2C, retrying in 2s");
+                 "main", "I2C backend failed, retrying in 2s...");
       sleep(2);
       continue;
     }

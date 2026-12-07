@@ -868,6 +868,7 @@ bool camera::init_cam() {
 bool camera::run() {
     if (!init_cam()) {
         std::cerr << "[WARN] Failed to initialize camera: " << m_device << std::endl;
+        std::cerr << "[WARN] Failed to start camera: " << m_device << std::endl;
         std::cerr << "No camera threads started, aborting" << std::endl;
         return false;
     }
@@ -875,6 +876,7 @@ bool camera::run() {
               << m_width << "x" << m_height << " @" << m_fps << "fps" << std::endl;
 
     // reading_loop
+    std::cout << "[READING-LOOP] Started for " << m_type << std::endl;
     std::vector<std::thread> threads;
     threads.emplace_back(&camera::reading_loop, this, std::ref(m_fd));
     if (!m_output_prefix.empty()) {
