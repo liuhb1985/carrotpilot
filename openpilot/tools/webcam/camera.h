@@ -148,6 +148,8 @@ public:
   bool open_device(const char* device);
   bool set_format(int width, int height);
   bool set_framerate(int fps);
+  bool request_buffers();
+  bool map_and_queue_buffers();
   bool stream_on();
   bool stream_off();
   bool start();

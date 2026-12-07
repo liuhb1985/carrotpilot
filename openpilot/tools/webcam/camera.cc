@@ -902,6 +902,14 @@ bool camera::set_framerate(int fps) {
   return set_frame_rate(m_fd, fps);
 }
 
+bool camera::request_buffers() {
+  return request_buffers(m_fd);
+}
+
+bool camera::map_and_queue_buffers() {
+  return map_and_queue_buffers(m_fd);
+}
+
 bool camera::stream_on() {
   return start_capture(m_fd);
 }
@@ -941,7 +949,7 @@ bool camera::init(const char* device, int width, int height, int fps) {
     close_camera();
     return false;
   }
-  if (!init_buffer(m_fd)) {
+  if (!request_buffers() || !map_and_queue_buffers()) {
     close_camera();
     return false;
   }
