@@ -130,20 +130,34 @@ private:
 public:
   std::string get_vision_type () { return m_type; }
   VisionStreamType get_stream_type() { return m_type_vision; }
+  const char* get_msg_name() const { return m_type.c_str(); }
   int width() {return m_width;}
   int height() {return m_height;}
   int get_actual_width() const { return m_actual_width; }
   int get_actual_height() const { return m_actual_height; }
+  int get_framerate() const { return m_fps; }
 
   bool init_cam();
 
   bool run();
 
+  // Binary CameraUSB-style lifecycle wrappers. These delegate to the existing
+  // source-path methods so behaviour is unchanged while exposing the same
+  // operations as the shipped binary (open/set_format/.../start/stop).
+  bool init(const char* device, int width, int height, int fps);
+  bool open_device(const char* device);
+  bool set_format(int width, int height);
+  bool set_framerate(int fps);
+  bool stream_on();
+  bool stream_off();
+  bool start();
+  void stop();
+
   uint64_t get_latest_sof();
 
   bool read_frame(std::vector<void*>& buffers, std::vector<size_t>& buffer_sizes, void*& out_data, size_t& out_size);
 
-  // Send yuv buffer.
+  // Existing source-path entry point.
   void send_yuv(uint32_t frame_id, VisionIpcServer &vipc_server, PubMaster &pm,
                 DashcamRecorder *dashcam, const DashcamOverlayInfo &overlay,
                 bool use_wide_cam);

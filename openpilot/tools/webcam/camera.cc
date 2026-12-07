@@ -860,47 +860,9 @@ void camera::close_camera() {
 }
 
 bool camera::init_cam() {
-  int fd = open_camera(m_device);
-    if (fd < 0) {
-        return false;
-    }
-
-    if (!set_camera_format(fd, m_width, m_height, V4L2_PIX_FMT_MJPEG)) {
-        close_camera();
-        return false;
-    }
-
-    if (!set_frame_rate(fd, m_fps)) {
-        close_camera();
-        return false;
-    }
-
-    if (!init_buffer(fd)) {
-        close_camera();
-        return false;
-    }
-
-    if (!start_capture(fd)) {
-        close_camera();
-        return false;
-    }
-
-    {
-        std::lock_guard<std::mutex> lk(m_mutex);
-        m_slots.assign(m_buf_count, FrameSlot());
-        m_last_frame = FrameSlot();
-        m_producer_idx = 0;
-        m_consumer_idx = 0;
-    }
-
-    // 仅在显式配置 CameraDebugExpTime / CameraDebugExpGain 时覆盖曝光，
-    // 否则保留摄像头自动曝光，避免把曝光强制为 0。
-    if (!Params().get("CameraDebugExpTime").empty() ||
-        !Params().get("CameraDebugExpGain").empty()) {
-        set_exposure(fd, read_param_int_or("CameraDebugExpTime", 100));
-    }
-
-    return true;
+  // Delegate to the binary-style lifecycle so the source path and the
+  // CameraUSB-compatible API share one initialization sequence.
+  return init(m_device, m_width, m_height, m_fps);
 }
 
 bool camera::run() {
@@ -924,6 +886,85 @@ bool camera::run() {
 
     std::cout << "[OK] Camera ready: " << m_type << std::endl;
     return true;
+}
+
+// ---- Binary CameraUSB-style lifecycle wrappers ----
+bool camera::open_device(const char* device) {
+  // open_camera() sets m_fd on success and closes/resets it on failure.
+  return open_camera(device) >= 0;
+}
+
+bool camera::set_format(int width, int height) {
+  return set_camera_format(m_fd, width, height, V4L2_PIX_FMT_MJPEG);
+}
+
+bool camera::set_framerate(int fps) {
+  return set_frame_rate(m_fd, fps);
+}
+
+bool camera::stream_on() {
+  return start_capture(m_fd);
+}
+
+bool camera::stream_off() {
+  if (m_fd < 0) {
+    return true;
+  }
+  v4l2_buf_type type = m_v4l2_buf_type;
+  if (ioctl(m_fd, VIDIOC_STREAMOFF, &type) == -1) {
+    std::cerr << "[CAMERA] VIDIOC_STREAMOFF failed: " << strerror(errno) << std::endl;
+    return false;
+  }
+  return true;
+}
+
+bool camera::start() {
+  return run();
+}
+
+void camera::stop() {
+  m_do_exit = true;
+  stream_off();
+}
+
+bool camera::init(const char* device, int width, int height, int fps) {
+  // Mirrors CameraUSB::init(device, w, h, fps): full V4L2 setup without
+  // spawning the reader thread, then let start()/run() launch it.
+  if (!open_device(device)) {
+    return false;
+  }
+  if (!set_format(width, height)) {
+    close_camera();
+    return false;
+  }
+  if (!set_framerate(fps)) {
+    close_camera();
+    return false;
+  }
+  if (!init_buffer(m_fd)) {
+    close_camera();
+    return false;
+  }
+  if (!stream_on()) {
+    close_camera();
+    return false;
+  }
+  {
+    std::lock_guard<std::mutex> lk(m_mutex);
+    m_slots.assign(m_buf_count, FrameSlot());
+    m_last_frame = FrameSlot();
+    m_producer_idx = 0;
+    m_consumer_idx = 0;
+  }
+
+  // 仅在显式配置 CameraDebugExpTime / CameraDebugExpGain 时覆盖曝光，
+  // 否则保留摄像头自动曝光，避免把曝光强制为 0。
+  if (!Params().get("CameraDebugExpTime").empty() ||
+      !Params().get("CameraDebugExpGain").empty()) {
+    set_exposure(m_fd, read_param_int_or("CameraDebugExpTime", 100));
+  }
+
+  return true;
 }
 
 double camera::calculate_y_average (std::vector<uint8_t> &yuv_data, int width, int height) {
