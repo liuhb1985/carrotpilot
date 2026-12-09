@@ -188,6 +188,8 @@ procs = [
   # Recovery happens after manager's IPC threads are running. Do not fork that
   # live interpreter: a blocked restart also stops managerState publication.
   PythonProcess("carrot_man", "openpilot.selfdrive.carrot.carrot_man", always_run, restart_if_crash=True, spawn=True),
+  # 行驶参数记录器：由 manager 统一管理，常驻独立进程，环形日志记录到 logs/drive_logs/。
+  PythonProcess("drive_logger", "openpilot.selfdrive.carrot.drive_logger", always_run, restart_if_crash=True),
   # carrot_navi permanently owns TCP 7714 and publishes navigation data over cereal.
   PythonProcess("carrot_navi", "openpilot.selfdrive.carrot.carrot_navi", always_run, restart_if_crash=True),
 
