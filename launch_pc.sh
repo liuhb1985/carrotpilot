@@ -72,16 +72,19 @@ else
 fi
 
 # CH347 sensord 可执行文件选择：
-#   1) 优先用随仓库分发的 ./ch347t 二进制（原 ubunch347t 已改名）
-#   2) 二进制缺失或不可执行时，回退到 ch347t.cc 编译的 ./ch347t-src（scons 产物）
-# 两者都不存在时保留 ./ch347t，由 manager 报错提示先获取/编译。
+#   0) 尊重外部显式设置的 SENSORD_CH347_BIN
+#   1) 优先用 ch347t.cc 编译的 ./ch347t-src（长期主线）
+#   2) src 尚未编译或不可执行时，回退到随仓库分发的 ./ch347t
+# 两者都不存在时保留 ./ch347t-src，由 manager 报错提示先编译。
 SENSORD_DIR="$PILOT_ROOT/openpilot/system/sensord"
-if [ -x "$SENSORD_DIR/ch347t" ]; then
-  export SENSORD_CH347_BIN="./ch347t"
-elif [ -x "$SENSORD_DIR/ch347t-src" ]; then
-  export SENSORD_CH347_BIN="./ch347t-src"
-else
-  export SENSORD_CH347_BIN="./ch347t"
+if [ -z "${SENSORD_CH347_BIN:-}" ]; then
+  if [ -x "$SENSORD_DIR/ch347t-src" ]; then
+    export SENSORD_CH347_BIN="./ch347t-src"
+  elif [ -x "$SENSORD_DIR/ch347t" ]; then
+    export SENSORD_CH347_BIN="./ch347t"
+  else
+    export SENSORD_CH347_BIN="./ch347t-src"
+  fi
 fi
 echo "[launch] sensord_ch347 binary: $SENSORD_CH347_BIN"
 

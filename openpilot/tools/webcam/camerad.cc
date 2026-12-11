@@ -342,9 +342,12 @@ void camerad::run() {
   const char* disable_road_env = getenv("DISABLE_ROAD");
   const char* disable_wide_env = getenv("DISABLE_WIDE_ROAD");
 
-  // CameraYawTrimDeg: shipped-binary camera yaw trim parameter.
+  // Diagnostic only: modeld/calibrationd apply CameraYawTrimDeg as param * 0.01.
+  // Keep this log in degrees so it matches the value actually used downstream.
+  // atof keeps malformed params harmless for a non-critical log field.
   const std::string yaw_trim_str = Params().get("CameraYawTrimDeg");
-  const float camera_yaw_trim_deg = yaw_trim_str.empty() ? 0.0f : static_cast<float>(atof(yaw_trim_str.c_str()));
+  const float yaw_trim_param = yaw_trim_str.empty() ? 0.0f : static_cast<float>(atof(yaw_trim_str.c_str()));
+  const float camera_yaw_trim_deg = yaw_trim_param * 0.01f;
 
   m_width = cam_width_env ? atoi(cam_width_env) : CAM_WIDTH;
   m_height = cam_height_env ? atoi(cam_height_env) : CAM_HEIGHT;
@@ -442,44 +445,3 @@ void camerad::run() {
   __dashcam_recorder = nullptr;
   std::cout << "[INFO] All threads exited" << std::endl;
 }
-
-/*
-#include <stdio.h>
-#include <string.h>
-#include <unistd.h>
-#include <sys/ioctl.h>
-#include <net/if.h>
-
-int mac() {
-  struct ifreq ifr;
-  int _fd = socket(AF_INET, SOCK_DGRAM, 0);
-
-  //strcpy(ifr.ifr_name, "eno1");
-  strcpy(ifr.ifr_name, "enp2s0");
-  if (ioctl(_fd, SIOCGIFHWADDR, &ifr) == -1) {
-      perror("Failed to get");
-      close(_fd);
-      return 1;
-  }
-
-  unsigned char *mac = (unsigned char *)ifr.ifr_hwaddr.sa_data;
-  char tmp_mac[64] = {0};
-  sprintf(tmp_mac , "%02x%02x%02x%02x%02x%02x", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
-  printf("%s ",tmp_mac);
-  if (strcmp("00e04d681709", tmp_mac)==0 ||
-  strcmp("001696ed01ed", tmp_mac)==0 ||
-  strcmp("00e04d681709", tmp_mac)==0 ||
-  strcmp("00f1f5363e64", tmp_mac)==0) {
-    close(_fd);
-
-    return 0;
-  }
-
-  //printf("%s\n", tmp_mac);
-  printf("Too bad...");
-  close(_fd);
-  //tmp_mac[4] = '\0';
-  //printf("%s\n", tmp_mac);
-  return 1;
-}
-*/

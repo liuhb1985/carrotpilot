@@ -1152,7 +1152,9 @@ static void sensor_read_loop(
                    reinit_attempts,
                    MAX_REINIT_ATTEMPTS);
 
-        // 重新初始化后朝向可能变化，丢弃旧样本，避免污染标定。
+        // Mounting yaw is installation-specific and survives sensor reinit.
+        // Discard only in-flight samples so an unfinished calibration does not
+        // mix data from before and after the reinit.
         yaw_samples.clear();
         yaw_sample_ticks = 0;
 
