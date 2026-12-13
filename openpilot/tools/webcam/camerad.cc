@@ -107,8 +107,6 @@ static std::string detect_videos_path() {
 
 std::string PATH_VIDEOS = detect_videos_path(); // Save record videos.
 
-int mac();
-
 // 等待 modeld 订阅指定 VisionIPC 流；返回首次连上的时刻（ns），超时返回 0。
 // 对齐二进制的 connect_to_vipc_server(const std::string&, bool) 语义。
 static uint64_t connect_to_vipc_server(VisionIpcServer &server, VisionStreamType stream,
