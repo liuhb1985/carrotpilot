@@ -16,6 +16,18 @@ WEBCAM = os.getenv("USE_WEBCAM") is not None
 USBCAM = os.getenv("USE_USBCAM") is not None
 CARROT_WEB_EXTERNAL = os.getenv("CARROT_WEB_EXTERNAL") == "1"
 
+def ch347_binary() -> str:
+  explicit = os.getenv("SENSORD_CH347_BIN")
+  if explicit:
+    return explicit
+
+  sensord_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "sensord"))
+  for name in ("ch347t-src", "ch347t"):
+    candidate = os.path.join(sensord_dir, name)
+    if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+      return f"./{name}"
+  return "./ch347t-src"
+
 def driverview(started: bool, params: Params, CP: car.CarParams) -> bool:
   return started or params.get_bool("IsDriverViewEnabled")
 
@@ -128,7 +140,7 @@ procs = [
 
   NativeProcess("camerad", "openpilot/system/camerad", ["./camerad"], driverview, enabled=not WEBCAM and not USBCAM),
   PythonProcess("webcamerad", "openpilot.tools.webcam.camerad", driverview, enabled=WEBCAM and not USBCAM),
-  # C++ 版 webcam camerad：优先运行功能完整的 camerad 二进制；失败时回退源码编译的 camerad-src。
+  # C++ 版 webcam camerad：优先运行源码编译的 camerad-src；失败或不可用时回退随仓库分发的 camerad。
   NativeProcess("usbcamerad", "openpilot/tools/webcam", ["bash", "./camerad_wrapper.sh"], driverview, enabled=USBCAM and not WEBCAM),
   # USB 盲区摄像头采集 + YOLO 检测 + VisionIPC 推流（电子后视镜）
   NativeProcess("cam_blindspot", "camera", ["./cam_blindspot"], always_run, enabled=PC),
@@ -143,9 +155,9 @@ procs = [
   PythonProcess("dmonitoringmodeld", "openpilot.selfdrive.modeld.dmonitoringmodeld", enable_dm_model, enabled=(WEBCAM or not PC)),
   PythonProcess("sensord", "openpilot.system.sensord.sensord", only_onroad, enabled=not PC),
   # PC 上用 CH347 USB-I2C 转接板直读 LSM6DS3（加速度计 + 陀螺仪 + 温度）
-  # 由 launch_pc.sh 选择：优先随仓库分发的 ./ch347t 二进制，回退 ch347t.cc 编译的 ./ch347t-src
+  # 尊重 launch_pc.sh 的显式选择；未设置时源码优先：./ch347t-src 可用则运行，否则回退 ./ch347t
   NativeProcess("sensord_ch347", "openpilot/system/sensord",
-                [os.getenv("SENSORD_CH347_BIN", "./ch347t")], always_run, enabled=PC),
+                [ch347_binary()], always_run, enabled=PC),
   PythonProcess("ui", "openpilot.selfdrive.ui.ui", always_run, restart_if_crash=True),
   PythonProcess("soundd", "openpilot.selfdrive.ui.soundd", driverview),
   PythonProcess("locationd", "openpilot.selfdrive.locationd.locationd", only_onroad),
