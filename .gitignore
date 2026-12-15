@@ -72,8 +72,9 @@ system/camerad/camerad
 system/camerad/test/ae_gray_test
 camera/cam_blindspot
 camera/dashcam_videos/
-# YOLO 模型体积较大，按需从外部拷入 camera/ 或改用绝对路径
+# YOLO 模型体积较大，默认模型随仓库提供；其他模型仍按需外部拷入
 camera/*.onnx
+!camera/yolov5s.onnx
 
 notebooks
 hyperthneed

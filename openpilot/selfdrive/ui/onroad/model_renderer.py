@@ -13,7 +13,7 @@ from openpilot.common.params import Params
 from openpilot.selfdrive.locationd.calibrationd import HEIGHT_INIT
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.selfdrive.ui.radar_display import select_radar_display_points
-from openpilot.selfdrive.ui.vision_status import blindspot_source_packet, blindspot_sources
+from openpilot.selfdrive.ui.vision_status import blindspot_source_kinds, blindspot_source_packet
 from openpilot.selfdrive.ui.road_markings import (
   LANE_DASH_LENGTH_M as LANE_DASH_LENGTH_M, LANE_DASH_GAP_M as LANE_DASH_GAP_M,
   lane_dash_segments, project_lane_segments, project_blindspot_barrier, blindspot_barrier_quads,
@@ -1053,6 +1053,7 @@ class ModelRenderer(Widget):
 
     oem_color = rl.Color(255, 215, 0, 150)
     vision_color = rl.Color(64, 156, 255, 165)
+    camera_color = rl.Color(128, 64, 255, 180)
     combined_color = rl.Color(255, 128, 128, 190)
     assist_color = rl.Color(0, 204, 0, 150)
     source_packet = blindspot_source_packet(sm, time.monotonic_ns())
@@ -1063,15 +1064,17 @@ class ModelRenderer(Widget):
     )
 
     if left_blindspot:
-      left_oem, left_vision = blindspot_sources(car_state, "left", source_packet)
-      color = combined_color if left_oem and left_vision else vision_color if left_vision else oem_color
+      left_oem, left_vision, left_camera = blindspot_source_kinds(car_state, "left", source_packet)
+      color = combined_color if left_oem and (left_vision or left_camera) else \
+              vision_color if left_vision else camera_color if left_camera else oem_color
       self._draw_blind_spot_segments_carrot(self._carrot_lane_barrier_vertices[0], color)
     elif left_assist:
       self._draw_blind_spot_segments_carrot(self._carrot_lane_barrier_vertices[0], assist_color)
 
     if right_blindspot:
-      right_oem, right_vision = blindspot_sources(car_state, "right", source_packet)
-      color = combined_color if right_oem and right_vision else vision_color if right_vision else oem_color
+      right_oem, right_vision, right_camera = blindspot_source_kinds(car_state, "right", source_packet)
+      color = combined_color if right_oem and (right_vision or right_camera) else \
+              vision_color if right_vision else camera_color if right_camera else oem_color
       self._draw_blind_spot_segments_carrot(self._carrot_lane_barrier_vertices[1], color)
     elif right_assist:
       self._draw_blind_spot_segments_carrot(self._carrot_lane_barrier_vertices[1], assist_color)

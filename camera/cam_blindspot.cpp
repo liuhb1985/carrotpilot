@@ -39,11 +39,17 @@
 #include "cereal/messaging/messaging.h"
 // VisionIPC server for pushing camera frames to UI
 #include "msgq/visionipc/visionipc_server.h"
+#include "msgq/visionipc/visionipc_client.h"
 #include "msgq/visionipc/visionbuf.h"
 
 using namespace std;
 using namespace json11;
 using namespace chrono;
+
+static bool use_vision_ipc_wide() {
+  const char* value = getenv("USE_VISION_IPC");
+  return value != nullptr && value[0] != '\0' && string(value) != "0";
+}
 
 #define FW_VERSION "1.0.02"
 
@@ -112,6 +118,54 @@ std::string g_vaip_config = "vaip_config.json";
 // 模型是否真的可用；纯后视镜模式为 false
 std::atomic<bool> g_detection_enabled{false};
 
+// cpv9-pc-dst 的 rois.txt 使用 640x384 坐标系；运行时映射到本项目画面，
+// 源文件保持原样，界面上编辑后也会反算回该坐标系保存。
+static const int ROI_SOURCE_WIDTH = 640;
+static const int ROI_SOURCE_HEIGHT = 384;
+
+static int roi_active_height() {
+  // wide 流为 16:9，letterbox 到 capture_width x capture_height 后只占中间区域
+  return std::min(capture_height, capture_width * 9 / 16);
+}
+
+static int roi_active_width() {
+  return std::min(capture_width, roi_active_height() * 16 / 9);
+}
+
+static cv::Point roi_source_to_frame(cv::Point p) {
+  if (use_vision_ipc_wide()) {
+    const int active_w = roi_active_width();
+    const int active_h = roi_active_height();
+    const int offset_x = (capture_width - active_w) / 2;
+    const int offset_y = (capture_height - active_h) / 2;
+    return cv::Point(
+      offset_x + static_cast<int>(std::lround(p.x * static_cast<double>(active_w) / ROI_SOURCE_WIDTH)),
+      offset_y + static_cast<int>(std::lround(p.y * static_cast<double>(active_h) / ROI_SOURCE_HEIGHT)));
+  }
+  return cv::Point(
+    static_cast<int>(std::lround(p.x * static_cast<double>(capture_width) / ROI_SOURCE_WIDTH)),
+    static_cast<int>(std::lround(p.y * static_cast<double>(capture_height) / ROI_SOURCE_HEIGHT)));
+}
+
+static cv::Point roi_frame_to_source(cv::Point p) {
+  int sx = 0;
+  int sy = 0;
+  if (use_vision_ipc_wide()) {
+    const int active_w = roi_active_width();
+    const int active_h = roi_active_height();
+    const int offset_x = (capture_width - active_w) / 2;
+    const int offset_y = (capture_height - active_h) / 2;
+    const int x = std::max(0, p.x - offset_x);
+    const int y = std::max(0, p.y - offset_y);
+    sx = static_cast<int>(std::lround(x * static_cast<double>(ROI_SOURCE_WIDTH) / active_w));
+    sy = static_cast<int>(std::lround(y * static_cast<double>(ROI_SOURCE_HEIGHT) / active_h));
+  } else {
+    sx = static_cast<int>(std::lround(p.x * static_cast<double>(ROI_SOURCE_WIDTH) / capture_width));
+    sy = static_cast<int>(std::lround(p.y * static_cast<double>(ROI_SOURCE_HEIGHT) / capture_height));
+  }
+  return cv::Point(std::min(ROI_SOURCE_WIDTH, std::max(0, sx)),
+                   std::min(ROI_SOURCE_HEIGHT, std::max(0, sy)));
+}
 
 std::mutex frame_mutex;
 std::mutex lane_mutex;
@@ -516,24 +570,12 @@ static DetectionResult detect_cars(cv::Mat&, DetSession) {
 // ---------------- VisionIPC 推流 ----------------
 // 把 BGR 画面转换为 YUV NV12 格式并推送到 VisionIPC buffer
 // 这是 CameraWidget 期望的格式（Y 平面 + UV 交织平面）
-void publish_to_vipc(int cam_id, const cv::Mat& bgr_frame) {
-    if (!g_vipc_server || !vipc_enabled) return;
-    if (bgr_frame.empty()) return;
+static void publish_vipc_side(VisionStreamType stream_type, const cv::Mat& bgr_frame) {
+    if (!g_vipc_server || !vipc_enabled || bgr_frame.empty()) return;
 
-    // 根据 camera_sign 决定推送到左盲区流还是右盲区流
-    // sign=0 -> 左盲区, sign=1 -> 右盲区
-    VisionStreamType stream_type;
-    uint32_t frame_id;
-    if (cam_id < (int)camera_sign.size() && camera_sign[cam_id] == 0) {
-        stream_type = VisionStreamType::VISION_STREAM_BLIND_LEFT;
-        frame_id = g_vipc_frame_id_left.fetch_add(1);
-    } else if (cam_id < (int)camera_sign.size() && camera_sign[cam_id] == 1) {
-        stream_type = VisionStreamType::VISION_STREAM_BLIND_RIGHT;
-        frame_id = g_vipc_frame_id_right.fetch_add(1);
-    } else {
-        return;  // 未知 sign，跳过
-    }
-
+    const bool is_left = stream_type == VisionStreamType::VISION_STREAM_BLIND_LEFT;
+    const uint32_t frame_id = is_left ? g_vipc_frame_id_left.fetch_add(1) + 1
+                                      : g_vipc_frame_id_right.fetch_add(1) + 1;
     const uint64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
 
@@ -542,7 +584,6 @@ void publish_to_vipc(int cam_id, const cv::Mat& bgr_frame) {
     VisionBuf* buf = g_vipc_server->get_buffer(stream_type);
     if (!buf || !buf->addr) return;
 
-    // 确保尺寸匹配（如不匹配则 resize）
     cv::Mat resized;
     if (bgr_frame.cols != (int)buf->width || bgr_frame.rows != (int)buf->height) {
         cv::resize(bgr_frame, resized, cv::Size(buf->width, buf->height));
@@ -553,25 +594,17 @@ void publish_to_vipc(int cam_id, const cv::Mat& bgr_frame) {
     // 电子后视镜效果：水平镜像，使画面方向与车内后视镜一致
     cv::flip(resized, resized, 1);
 
-    // BGR -> YUV I420 -> NV12 (Y 平面 + UV 交织平面)
-    // VisionBuf 的内存布局：[Y plane: width*height][UV plane: width*height/2]
-    // NV12: UV 交织 (U0 V0 U1 V1 ...)
     cv::Mat yuv_i420;
     cv::cvtColor(resized, yuv_i420, cv::COLOR_BGR2YUV_I420);
 
     uint8_t* dst = (uint8_t*)buf->addr;
-    int y_size = buf->width * buf->height;
-
-    // 复制 Y 平面
+    const int y_size = static_cast<int>(buf->width) * static_cast<int>(buf->height);
     memcpy(dst, yuv_i420.data, y_size);
 
-    // I420 -> NV12：把 U 和 V 交织为 UV
-    // I420 布局：[Y: w*h][U: w*h/4][V: w*h/4]
-    // NV12 布局：[Y: w*h][UV: w*h/2]，UV 交织
     const uint8_t* u_plane = yuv_i420.data + y_size;
     const uint8_t* v_plane = u_plane + y_size / 4;
     uint8_t* uv_dst = dst + buf->uv_offset;
-    int uv_pixels = y_size / 4;  // UV 各占这么多字节
+    const int uv_pixels = y_size / 4;
     for (int i = 0; i < uv_pixels; i++) {
         uv_dst[2*i]     = u_plane[i];
         uv_dst[2*i + 1] = v_plane[i];
@@ -585,13 +618,68 @@ void publish_to_vipc(int cam_id, const cv::Mat& bgr_frame) {
     };
     g_vipc_server->send(buf, &extra, false);  // false: 不需要 OpenCL sync
 
-    // 只有真正推流成功才刷新活跃时间：画面不可用时 blindSpot.valid 必须过期，
-    // 否则上层会一直使用旧的 BSD 状态。
-    if (stream_type == VisionStreamType::VISION_STREAM_BLIND_LEFT) {
+    // 只有真正推流成功才刷新活跃时间：画面不可用时 blindSpot.valid 必须过期
+    if (is_left) {
         g_last_frame_ms_left = now_ms;
     } else {
         g_last_frame_ms_right = now_ms;
     }
+}
+
+void publish_to_vipc(int cam_id, const cv::Mat& bgr_frame) {
+    if (cam_id < 0 || cam_id >= static_cast<int>(camera_sign.size())) return;
+    if (camera_sign[cam_id] == 0) {
+        publish_vipc_side(VisionStreamType::VISION_STREAM_BLIND_LEFT, bgr_frame);
+    } else if (camera_sign[cam_id] == 1) {
+        publish_vipc_side(VisionStreamType::VISION_STREAM_BLIND_RIGHT, bgr_frame);
+    }
+}
+
+// 单路前摄广角同时承担左右盲区：按 dst ROI 的包络裁出左右画面分别推送，
+// 这样 UI 的左右后视镜都有画面，blindSpot 的 leftValid/rightValid 也都会刷新。
+static cv::Rect side_crop_rect(const CameraROI& roi, const cv::Mat& frame, bool left) {
+    const size_t idx = left ? 0 : 1;
+    cv::Rect rect = cv::Rect(0, 0, frame.cols, frame.rows);
+    if (roi.sub_rois.size() > idx && !roi.sub_rois[idx].polygon.empty()) {
+        rect = cv::boundingRect(roi.sub_rois[idx].polygon);
+    } else {
+        const int half = frame.cols / 2;
+        rect = left ? cv::Rect(0, 0, half, frame.rows)
+                    : cv::Rect(half, 0, frame.cols - half, frame.rows);
+    }
+    rect &= cv::Rect(0, 0, frame.cols, frame.rows);
+
+    const int margin_x = std::max(4, rect.width / 10);
+    const int margin_y = std::max(4, rect.height / 10);
+    const int wanted_w = rect.width + 2 * margin_x;
+    const int wanted_h = rect.height + 2 * margin_y;
+    const double aspect = (vipc_width > 0 && vipc_height > 0)
+                              ? static_cast<double>(vipc_width) / vipc_height
+                              : 4.0 / 3.0;
+
+    // 后视镜 UI 是 4:3：裁出与显示比例一致的窗口，避免把窄 ROI 拉变形
+    int crop_w = std::max(wanted_w, static_cast<int>(std::lround(wanted_h * aspect)));
+    int crop_h = static_cast<int>(std::lround(crop_w / aspect));
+    if (crop_h < wanted_h) {
+        crop_h = wanted_h;
+        crop_w = static_cast<int>(std::lround(crop_h * aspect));
+    }
+    crop_w = std::max(1, std::min(crop_w, frame.cols));
+    crop_h = std::max(1, std::min(crop_h, frame.rows));
+
+    const int cx = rect.x + rect.width / 2;
+    const int cy = rect.y + rect.height / 2;
+    const int x0 = std::max(0, std::min(cx - crop_w / 2, frame.cols - crop_w));
+    const int y0 = std::max(0, std::min(cy - crop_h / 2, frame.rows - crop_h));
+    return cv::Rect(x0, y0, crop_w, crop_h);
+}
+
+void publish_wide_side_streams(int cam_id, const cv::Mat& bgr_frame) {
+    if (cam_id < 0 || cam_id >= static_cast<int>(camera_rois.size())) return;
+    publish_vipc_side(VisionStreamType::VISION_STREAM_BLIND_LEFT,
+                      bgr_frame(side_crop_rect(camera_rois[cam_id], bgr_frame, true)));
+    publish_vipc_side(VisionStreamType::VISION_STREAM_BLIND_RIGHT,
+                      bgr_frame(side_crop_rect(camera_rois[cam_id], bgr_frame, false)));
 }
 
 
@@ -924,10 +1012,89 @@ static bool capture_v4l2_device(const std::string& device, int cam_id) {
     return healthy;
 }
 
+// 共享 usbcamerad 的 wide 流：避免盲区和 wide 摄像头抢占同一 V4L2 设备
+void capture_from_vision_ipc_wide(int cam_id) {
+    VisionIpcClient client("camerad", VISION_STREAM_WIDE_ROAD, false);
+    cout << "[CAP] cam" << cam_id << " using VisionIPC wide stream" << endl;
+
+    while (running) {
+        if (!client.connect(false)) {
+            this_thread::sleep_for(chrono::milliseconds(100));
+            continue;
+        }
+
+        auto last_frame_time = chrono::steady_clock::now();
+        while (running) {
+            VisionBuf *buf = client.recv();
+            const auto now = chrono::steady_clock::now();
+            if (buf == nullptr) {
+                if (chrono::duration_cast<chrono::milliseconds>(now - last_frame_time).count() > 2000) {
+                    cerr << "[CAP] cam" << cam_id << " VisionIPC wide recv timeout, reconnecting" << endl;
+                    break;
+                }
+                this_thread::sleep_for(chrono::milliseconds(10));
+                continue;
+            }
+            last_frame_time = now;
+
+            if (buf->len < (size_t)buf->width * buf->height * 3 / 2) continue;
+            cv::Mat yuv(static_cast<int>(buf->height) * 3 / 2, static_cast<int>(buf->width),
+                        CV_8UC1, buf->addr);
+            cv::Mat source;
+            cv::cvtColor(yuv, source, cv::COLOR_YUV2BGR_NV12);
+            if (source.empty()) continue;
+
+            // 保留本项目 640x480 内部画面和主界面 4:3 后视镜：
+            // 16:9 广角帧等比缩放后上下补黑边，不拉伸、不裁掉左右视野。
+            static bool logged_wide_size = false;
+            if (!logged_wide_size) {
+                cout << "[CAP] wide input " << source.cols << "x" << source.rows
+                     << " -> " << capture_width << "x" << capture_height << " (letterbox)" << endl;
+                logged_wide_size = true;
+            }
+            // 先强制成 16:9，再缩放到 ROI 映射使用的活动区域，保证左右 ROI 始终对齐
+            cv::Mat aspect_src = source;
+            const double src_aspect = static_cast<double>(source.cols) / source.rows;
+            constexpr double kWideAspect = 16.0 / 9.0;
+            if (src_aspect > kWideAspect) {
+                const int crop_w = static_cast<int>(std::lround(source.rows * kWideAspect));
+                const int x0 = (source.cols - crop_w) / 2;
+                aspect_src = source(cv::Rect(x0, 0, crop_w, source.rows));
+            } else if (src_aspect < kWideAspect) {
+                const int crop_h = static_cast<int>(std::lround(source.cols / kWideAspect));
+                const int y0 = (source.rows - crop_h) / 2;
+                aspect_src = source(cv::Rect(0, y0, source.cols, crop_h));
+            }
+            const int active_w = roi_active_width();
+            const int active_h = roi_active_height();
+            cv::Mat scaled;
+            cv::resize(aspect_src, scaled, cv::Size(active_w, active_h));
+            cv::Mat img = cv::Mat::zeros(capture_height, capture_width, CV_8UC3);
+            const int offset_x = (capture_width - active_w) / 2;
+            const int offset_y = (capture_height - active_h) / 2;
+            scaled.copyTo(img(cv::Rect(offset_x, offset_y, active_w, active_h)));
+
+            try {
+                publish_wide_side_streams(cam_id, img);
+            } catch (...) {
+                // 推流失败不影响采集
+            }
+            record_dashcam_frame(cam_id, img);
+            if (car_detect[cam_id] > 0) {
+                push_frame(cam_id, img);
+            }
+        }
+    }
+}
+
 // 采集线程入口：设备掉线/复位后自动重连（USB 链路异常时不用重启整个进程）
 void capture_from_camera(const std::string& device, int cam_id) {
     if (fake_mode) {
         capture_fake(cam_id);
+        return;
+    }
+    if (use_vision_ipc_wide()) {
+        capture_from_vision_ipc_wide(cam_id);
         return;
     }
 
@@ -1270,21 +1437,27 @@ void dashcam_management_thread() {
 void save_rois_threadsafe(const std::string& filename){
     std::lock_guard<std::mutex> lock(roi_file_mutex);
     std::ofstream ofs(filename);
-    for(auto& roi: camera_rois){
-        for(auto& pt: roi.polygon) ofs << pt.x << " " << pt.y << " ";
-        ofs << "\n";
+    for(const auto& cam_roi : camera_rois){
+        for(const auto& sub_roi : cam_roi.sub_rois){
+            for(const auto& pt : sub_roi.polygon){
+                const cv::Point src = roi_frame_to_source(pt);
+                ofs << src.x << " " << src.y << " ";
+            }
+            ofs << "\n";
+        }
     }
 }
 
 void save_rois(const std::string& filename){
     std::ofstream ofs(filename);
-    // 保存每个摄像头的所有子ROI区域
+    // 保存回 dst 的 640x384 坐标系，避免重启后重复缩放
     for(const auto& cam_roi : camera_rois){
         for (const auto& sub_roi : cam_roi.sub_rois) {
             if (!sub_roi.polygon.empty()) {
-                for(auto& pt: sub_roi.polygon) ofs<<pt.x<<" "<<pt.y<<" ";
-            } else {
-                // 空 ROI 保存为空行，保持行数对应关系
+                for(const auto& pt : sub_roi.polygon){
+                    const cv::Point src = roi_frame_to_source(pt);
+                    ofs << src.x << " " << src.y << " ";
+                }
             }
             ofs<<"\n";
         }
@@ -1307,7 +1480,7 @@ void load_rois(const std::string& filename){
         std::vector<cv::Point> polygon;
         std::istringstream iss(line);
         int x,y;
-        while(iss>>x>>y) polygon.push_back(cv::Point(x,y));
+        while(iss>>x>>y) polygon.push_back(roi_source_to_frame(cv::Point(x,y)));
         if (!polygon.empty()) {
             temp_polygons.push_back(polygon);
         }
@@ -2327,8 +2500,20 @@ int main() {
         g_pm = nullptr;
     }
 
-    // === 新增：自动过滤无效摄像头（fake / 视频源模式不探测）===
-    if (!fake_mode && filter_unusable_cameras(devices, camera_sign, car_detect) == 0) {
+    // VisionIPC 模式共享 usbcamerad 的 wide 流，绕过物理摄像头探测；
+    // 未启用时保留原有 V4L2 直采与 fake/file 自测路径。
+    if (use_vision_ipc_wide()) {
+        devices.clear();
+        devices.push_back("vision_ipc_wide");
+        camera_sign.clear();
+        camera_sign.push_back(0);
+        car_detect.clear();
+        car_detect.push_back(1);
+        // 单路广角同时承担左右盲区，两侧都视为已配置有效相机
+        left_cam_valid = true;
+        right_cam_valid = true;
+        cout << "[CFG] VisionIPC wide input enabled, left+right BSD from one stream" << endl;
+    } else if (!fake_mode && filter_unusable_cameras(devices, camera_sign, car_detect) == 0) {
         return -1;  // 没有可用摄像头则退出
     }
 
@@ -2372,10 +2557,15 @@ int main() {
             // 为每个流创建 4 个缓冲区（轮换使用，避免读写冲突）
             const int NUM_VIPC_BUFFERS = 4;
             bool has_left = false, has_right = false;
-            for (int i = 0; i < cam_max_num; i++) {
-                if (i < (int)camera_sign.size()) {
-                    if (camera_sign[i] == 0) has_left = true;
-                    if (camera_sign[i] == 1) has_right = true;
+            if (use_vision_ipc_wide()) {
+                // 单路广角要同时给 UI 左右后视镜供流
+                has_left = has_right = true;
+            } else {
+                for (int i = 0; i < cam_max_num; i++) {
+                    if (i < (int)camera_sign.size()) {
+                        if (camera_sign[i] == 0) has_left = true;
+                        if (camera_sign[i] == 1) has_right = true;
+                    }
                 }
             }
             if (has_left) {

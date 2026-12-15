@@ -3,6 +3,7 @@
   "raw_conf_threshold": 0.5,
   "nms_conf_threshold": 0.5,
   "nms_threshold": 0.5,
+  "model_path": "yolov5s.onnx",
   "show_video": true,
   "single_window": true,
   "dashcam": {

@@ -88,8 +88,14 @@ if [ -z "${SENSORD_CH347_BIN:-}" ]; then
 fi
 echo "[launch] sensord_ch347 binary: $SENSORD_CH347_BIN"
 
+# 盲区默认共享 usbcamerad 的 wide VisionIPC 流，避免与 wide 摄像头抢占 V4L2。
+# 设置 USE_VISION_IPC=0 可回到 camera.json 里的直采路径。
+if [ -z "${USE_VISION_IPC:-}" ]; then
+  export USE_VISION_IPC=1
+fi
+
 # 盲区电子后视镜：需先编译 camera/cam_blindspot（scons camera/cam_blindspot），
-# 摄像头路径见 camera/camera.json；进程由 manager 默认拉起，无需额外环境变量。
+# 并准备 camera/yolov5s.onnx；进程由 manager 默认拉起，DISABLE_CAM_BLINDSPOT 可关闭。
 # 传绝对路径（by-id）让 camerad 直接打开；USE_CAMPATH 留空，避免数字索引被当成 by-path 名称。
 # 默认走 C++ usbcamerad；外部指定 USE_WEBCAM=1 时改走 Python webcamerad，两者互斥。
 if [ -n "${USE_WEBCAM:-}" ]; then
@@ -98,6 +104,56 @@ if [ -n "${USE_WEBCAM:-}" ]; then
 else
   unset USE_WEBCAM
   export USE_USBCAM=1
+fi
+
+# 借鉴 cpv9-pc-dst 的开机后布局守护：默认关闭。
+# 启用后只读取主窗实际几何，把日志终端贴到主窗下方并在启动初期短暂置顶；
+# 不设置主窗尺寸/全屏，raylib 的分辨率自适应和黑边居中逻辑完全保留。
+if [ "${LAYOUT_GUARD:-0}" = "1" ] && command -v wmctrl >/dev/null 2>&1; then
+  (
+    ui_on_top_seconds="${UI_ON_TOP_SECONDS:-10}"
+    elapsed=0
+    aligned_ui=""
+    release_at=-1
+    log_win="${WINDOWID:-}"
+    while [ "$elapsed" -lt 40 ]; do
+      ui_win=$(wmctrl -l 2>/dev/null | grep -Ei '(^|[[:space:]])UI$|openpilot|MainWindow' \
+               | grep -vEi 'code|chrome|firefox' | head -n 1 | cut -d' ' -f1)
+      if [ -n "$ui_win" ] && [ "$ui_win" != "$aligned_ui" ]; then
+        if [ "$ui_on_top_seconds" -gt 0 ]; then
+          wmctrl -i -r "$ui_win" -b add,above 2>/dev/null || true
+          wmctrl -i -a "$ui_win" 2>/dev/null || true
+          release_at=$((elapsed + ui_on_top_seconds * 2))
+        fi
+        aligned_ui="$ui_win"
+      fi
+      if [ -n "$aligned_ui" ] && [ "$release_at" -ge 0 ] && [ "$elapsed" -ge "$release_at" ]; then
+        wmctrl -i -r "$aligned_ui" -b remove,above 2>/dev/null || true
+        release_at=-1
+      fi
+
+      target_y=0
+      if [ -n "$ui_win" ]; then
+        geom=$(wmctrl -l -G 2>/dev/null | awk -v id="$ui_win" '$1 == id { print; exit }')
+        actual_y=$(echo "$geom" | awk '{print $4}')
+        actual_h=$(echo "$geom" | awk '{print $6}')
+        if [ -n "$actual_y" ] && [ -n "$actual_h" ] && \
+           [ "$actual_y" -eq "$actual_y" ] 2>/dev/null && \
+           [ "$actual_h" -eq "$actual_h" ] 2>/dev/null; then
+          target_y=$((actual_y + actual_h))
+        fi
+      fi
+      if [ -n "$log_win" ] && [ "$target_y" -gt 0 ]; then
+        wmctrl -i -r "$log_win" -e 0,0,"$target_y",1280,360 2>/dev/null || true
+      fi
+
+      sleep 0.5
+      elapsed=$((elapsed + 1))
+    done
+    if [ -n "$aligned_ui" ]; then
+      wmctrl -i -r "$aligned_ui" -b remove,above 2>/dev/null || true
+    fi
+  ) &
 fi
 
 BIG=1 USE_CAMPATH= \

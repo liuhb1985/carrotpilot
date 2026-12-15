@@ -15,6 +15,7 @@ except ModuleNotFoundError:
 WEBCAM = os.getenv("USE_WEBCAM") is not None
 USBCAM = os.getenv("USE_USBCAM") is not None
 CARROT_WEB_EXTERNAL = os.getenv("CARROT_WEB_EXTERNAL") == "1"
+DISABLE_CAM_BLINDSPOT = os.getenv("DISABLE_CAM_BLINDSPOT") == "1"
 
 def ch347_binary() -> str:
   explicit = os.getenv("SENSORD_CH347_BIN")
@@ -143,7 +144,7 @@ procs = [
   # C++ 版 webcam camerad：优先运行源码编译的 camerad-src；失败或不可用时回退随仓库分发的 camerad。
   NativeProcess("usbcamerad", "openpilot/tools/webcam", ["bash", "./camerad_wrapper.sh"], driverview, enabled=USBCAM and not WEBCAM),
   # USB 盲区摄像头采集 + YOLO 检测 + VisionIPC 推流（电子后视镜）
-  NativeProcess("cam_blindspot", "camera", ["./cam_blindspot"], always_run, enabled=PC),
+  NativeProcess("cam_blindspot", "camera", ["./cam_blindspot"], always_run, enabled=PC and not DISABLE_CAM_BLINDSPOT),
   PythonProcess("proclogd", "openpilot.system.proclogd", only_onroad, enabled=platform.system() != "Darwin"),
   PythonProcess("journald", "openpilot.system.journald", only_onroad, platform.system() != "Darwin"),
   PythonProcess("micd", "openpilot.system.micd", iscar),

@@ -32,6 +32,8 @@ class BlindspotSourcePacket:
   right_oem: bool
   right_vision: bool
   received_nanos: int
+  left_camera: bool = False
+  right_camera: bool = False
 
 
 def parse_blindspot_source_packet(payload: bytes) -> BlindspotSourcePacket:
@@ -45,9 +47,10 @@ def parse_blindspot_source_packet(payload: bytes) -> BlindspotSourcePacket:
   if isinstance(received_nanos, bool) or not isinstance(received_nanos, int) or received_nanos < 0:
     raise ValueError("receivedMonoTimeNanos must be a non-negative integer")
   values = [left.get("oem"), left.get("vision"), right.get("oem"), right.get("vision")]
-  if any(not isinstance(value, bool) for value in values):
+  camera_values = [left.get("camera", False), right.get("camera", False)]
+  if any(not isinstance(value, bool) for value in values + camera_values):
     raise ValueError("blindspot source states must be booleans")
-  return BlindspotSourcePacket(*values, received_nanos)
+  return BlindspotSourcePacket(*values, received_nanos, *camera_values)
 
 
 def blindspot_source_packet(sm, now_nanos: int) -> BlindspotSourcePacket | None:
@@ -71,6 +74,12 @@ def blindspot_sources(car_state, side: str, packet: BlindspotSourcePacket | None
     return bool(getattr(packet, f"{side}_oem")), bool(getattr(packet, f"{side}_vision"))
   merged = bool(getattr(car_state, f"{side}Blindspot"))
   return merged, False
+
+
+def blindspot_source_kinds(car_state, side: str, packet: BlindspotSourcePacket | None = None) -> tuple[bool, bool, bool]:
+  oem, vision = blindspot_sources(car_state, side, packet)
+  camera = bool(getattr(packet, f"{side}_camera", False)) if packet is not None else False
+  return oem, vision, camera
 
 
 def parse_vision_display_packet(payload: bytes) -> VisionDisplayPacket:
