@@ -3,7 +3,8 @@ import time
 import pyray as rl
 
 from openpilot.selfdrive.ui.ui_state import ui_state
-from openpilot.selfdrive.ui.vision_status import blindspot_source_packet, blindspot_sources, parse_vision_display_packet, vision_display_state
+from openpilot.selfdrive.ui.vision_status import (blindspot_source_kinds, blindspot_source_packet,
+                                                  parse_vision_display_packet, vision_display_state)
 from openpilot.system.ui.lib.application import FontWeight, gui_app
 from openpilot.system.ui.lib.multilang import tr
 from openpilot.system.ui.lib.text_measure import measure_text_cached
@@ -62,8 +63,9 @@ class VisionRenderer(Widget):
     source_colors = {}
     for side, active, is_left in (("left", left, True), ("right", right, False)):
       if active:
-        oem, vision = blindspot_sources(car_state, side, source_packet)
-        source_color = LIGHT_RED if oem and vision else BLUE if vision else AMBER
+        oem, vision, camera = blindspot_source_kinds(car_state, side, source_packet)
+        source_color = LIGHT_RED if oem and (vision or camera) else \
+                       BLUE if vision else rl.Color(128, 64, 255, 190) if camera else AMBER
         source_colors[side] = source_color
         x = rect.x + 6 if is_left else rect.x + rect.width - 12
         rl.draw_rectangle_rounded(rl.Rectangle(x, rect.y + 78, 6, 56), 0.8, 6, source_color)

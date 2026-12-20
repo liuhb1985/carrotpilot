@@ -22,6 +22,7 @@ from opendbc.car.car_helpers import get_car
 from opendbc.car.interfaces import CarInterfaceBase
 from openpilot.selfdrive.pandad import can_capnp_to_list, can_list_to_can_capnp
 from openpilot.selfdrive.car.alternative_experience import get_alternative_experience
+from openpilot.selfdrive.car.blindspot_camera import camera_blindspot_state
 from openpilot.selfdrive.car.card_diagnostics import invalid_can_messages, should_log_card_diagnostics
 from openpilot.selfdrive.car.cruise import VCruiseCarrot
 from openpilot.selfdrive.car.car_specific import MockCarState
@@ -87,7 +88,7 @@ class Car:
     self.can_sock = messaging.sub_sock('can', timeout=20)
     self.sm = messaging.SubMaster(['pandaStates', 'carControl', 'onroadEvents', 'carrotMan', 'longitudinalPlan',
                                    'radarState', 'modelV2', 'drivingModelData', 'customReservedRawData0',
-                                   'liveParameters', 'livePose', 'selfdriveState', 'lateralPlan'])
+                                   'liveParameters', 'livePose', 'selfdriveState', 'lateralPlan', 'blindSpot'])
     self.pm = messaging.PubMaster(['sendcan', 'carState', 'carParams', 'carOutput', 'customReservedRawData1'])
 
     self.can_rcv_cum_timeout_counter = 0
@@ -203,7 +204,8 @@ class Car:
     self.card_diag_can_timeouts = 0
     self.can_parser_result = ""
     self.xiaoge_vision_result: XiaogeVisionResult | None = None
-    self.xiaoge_blindspot_sources = (False, False, False, False)
+    # (left_oem, right_oem, left_vision, right_vision, left_camera, right_camera)
+    self.xiaoge_blindspot_sources = (False, False, False, False, False, False)
     self.xiaoge_blindspot_sources_published = None
     self.xiaoge_blindspot_sources_published_ns = 0
     self.xiaoge_vision_error_log_at_ns = 0
@@ -280,13 +282,22 @@ class Car:
           self.xiaoge_vision_error_log_at_ns = sm_done_ns
     left_oem, right_oem = bool(CS.leftBlindspot), bool(CS.rightBlindspot)
     left_vision, right_vision = xiaoge_blindspot_vision(self.xiaoge_vision_result, sm_done_ns)
-    self.xiaoge_blindspot_sources = (left_oem, right_oem, left_vision, right_vision)
+    # cam_blindspot 的相机 BSD 并入原车盲区：复用道路围栏、变道阻挡和告警，
+    # 但只接受仍在有效期、正在检测且该侧画面新鲜的侧向结果。
+    blind_received = self.sm.recv_time['blindSpot']
+    blind_msg = self.sm['blindSpot'] if blind_received > 0 and self.sm.valid['blindSpot'] else None
+    left_camera, right_camera = camera_blindspot_state(blind_msg, blind_received, sm_done_ns / 1e9)
+    self.xiaoge_blindspot_sources = (left_oem, right_oem, left_vision, right_vision, left_camera, right_camera)
     CS.leftBlindspotOem = left_oem
     CS.rightBlindspotOem = right_oem
     CS.leftBlindspotOnnx = left_vision
     CS.rightBlindspotOnnx = right_vision
     CS.blindspotSplitSourcesValid = True
     apply_xiaoge_vision_result(CS, self.xiaoge_vision_result, sm_done_ns)
+    if left_camera:
+      CS.leftBlindspot = True
+    if right_camera:
+      CS.rightBlindspot = True
     #self.t1 = time.monotonic()
 
     can_rcv_valid = len(can_strs) > 0
@@ -379,8 +390,8 @@ class Car:
         "type": "xiaogeBlindspotSources",
         "version": 1,
         "receivedMonoTimeNanos": now_ns,
-        "left": {"oem": sources[0], "vision": sources[2]},
-        "right": {"oem": sources[1], "vision": sources[3]},
+        "left": {"oem": sources[0], "vision": sources[2], "camera": sources[4]},
+        "right": {"oem": sources[1], "vision": sources[3], "camera": sources[5]},
       }, separators=(",", ":")).encode()
       source_msg = messaging.new_message("customReservedRawData1", size=len(payload), valid=True)
       source_msg.customReservedRawData1 = payload

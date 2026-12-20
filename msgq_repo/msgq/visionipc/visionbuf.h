@@ -11,6 +11,11 @@ enum VisionStreamType {
   VISION_STREAM_WIDE_ROAD,
 
   VISION_STREAM_MAP,
+
+  // Blind spot side cameras (electronic rear view mirror), produced by cam_blindspot
+  VISION_STREAM_BLIND_LEFT,
+  VISION_STREAM_BLIND_RIGHT,
+
   VISION_STREAM_MAX,
 };
 

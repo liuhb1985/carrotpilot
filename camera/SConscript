@@ -1,0 +1,75 @@
+import glob
+import os
+import subprocess
+
+Import('env', 'arch', 'messaging', 'common', 'visionipc')
+
+# cam_blindspot：USB 盲区摄像头采集 + YOLO 检测 + VisionIPC 推流（电子后视镜）
+# 依赖：系统 OpenCV 4（pkg-config）、可选 ONNX Runtime（没有则退化为纯后视镜）
+if arch in ('x86_64', 'aarch64'):
+  def pkg_config(*args):
+    try:
+      out = subprocess.check_output(['pkg-config', *args], stderr=subprocess.DEVNULL)
+      return out.decode().split()
+    except Exception:
+      return []
+
+  opencv_cflags = pkg_config('--cflags', 'opencv4')
+  opencv_libs = pkg_config('--libs', 'opencv4')
+
+  if not opencv_libs:
+    print('[cam_blindspot] OpenCV 4 not found (pkg-config opencv4), skipping')
+  else:
+    cam_env = env.Clone()
+
+    # 根 SConstruct 全局开了 -Werror，移植代码里保留了不少历史写法，这里单独关掉
+    cam_env['CCFLAGS'] = [f for f in cam_env.Flatten(cam_env['CCFLAGS']) if f != '-Werror']
+    cam_env['CXXFLAGS'] = [f for f in cam_env.Flatten(cam_env['CXXFLAGS']) if f != '-Werror']
+
+    # SCons 的 CPPPATH/LIBPATH/LIBS 需要目录名和库名，不能直接塞 -I/-L/-l 形式的字符串
+    opencv_lib_names = [f[2:] for f in opencv_libs if f.startswith('-l')]
+    opencv_libdir = pkg_config('--variable=libdir', 'opencv4')
+    cam_env.Append(
+      CPPPATH=[f[2:] for f in opencv_cflags if f.startswith('-I')],
+      CPPDEFINES=[f[2:] for f in opencv_cflags if f.startswith('-D')],
+      LIBPATH=opencv_libdir + [f[2:] for f in opencv_libs if f.startswith('-L')],
+    )
+
+    # ---- ONNX Runtime（可选）----
+    ort_dir = os.getenv('ONNXRUNTIME_DIR')
+    ort_candidates = [ort_dir] if ort_dir else []
+    ort_candidates.append(Dir('#third_party/onnxruntime').abspath)
+
+    ort_include = None
+    ort_lib = None
+    for cand in ort_candidates:
+      if not cand:
+        continue
+      inc = os.path.join(cand, 'include')
+      lib = os.path.join(cand, 'lib')
+      if os.path.exists(os.path.join(inc, 'onnxruntime_cxx_api.h')) and os.path.isdir(lib):
+        ort_include, ort_lib = inc, lib
+        break
+
+    if ort_include:
+      # 仓库自带的 ONNX Runtime 只有带版本号的动态库（如 libonnxruntime.so.1），
+      # 缺少开发用的 libonnxruntime.so 符号链接，直接写库名 'onnxruntime' 会被
+      # 根 SConstruct 的 vendored 库白名单判定为未提供的第三方库而报错。
+      # 因此优先按常规库名链接，缺失无版本号库时退回 GNU ld 的 -l:<文件名> 形式。
+      ort_libarg = 'onnxruntime'
+      if not any(os.path.exists(os.path.join(ort_lib, f'libonnxruntime{ext}'))
+                 for ext in ('.so', '.a', '.dylib')):
+        versioned = sorted(glob.glob(os.path.join(ort_lib, 'libonnxruntime.so.*')))
+        if versioned:
+          ort_libarg = f'-l:{os.path.basename(versioned[0])}'
+
+      cam_env.Append(CPPPATH=[ort_include], LIBPATH=[ort_lib], LIBS=[ort_libarg],
+                     RPATH=[ort_lib], CPPDEFINES=['BLINDSPOT_HAVE_ONNXRUNTIME'])
+      print(f'[cam_blindspot] ONNX Runtime: {ort_include} -> {ort_libarg}')
+    else:
+      print('[cam_blindspot] ONNX Runtime not found, building mirror-only '
+            '(set ONNXRUNTIME_DIR=/path/to/onnxruntime to enable YOLO)')
+
+    # 静态库顺序：调用方在前，被依赖的 common 在后
+    cam_env.Append(LIBS=[messaging, visionipc, common, 'pthread', 'dl', 'm'] + opencv_lib_names)
+    cam_env.Program('cam_blindspot', ['cam_blindspot.cpp'])

@@ -1,0 +1,65 @@
+From 8ffc8e5fe4cb90a206486aba2ed816bf4ffb1fbc Mon Sep 17 00:00:00 2001
+From: liuhb1985 <liuhb1985@163.com>
+Date: Fri, 4 Dec 2026 07:44:58 +0800
+Subject: [PATCH 06/12] =?UTF-8?q?=E6=91=84=E5=83=8F=E5=A4=B4=E9=85=8D?=
+ =?UTF-8?q?=E7=BD=AE=E7=B2=BE=E7=AE=80=E4=B8=BA=E5=8D=95=E8=B7=AF=E5=B9=B6?=
+ =?UTF-8?q?=E6=94=B9=E7=94=A8=20USB=20=E8=AE=BE=E5=A4=87=20ID=20=E8=AF=86?=
+ =?UTF-8?q?=E5=88=AB?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+---
+ camera/camera.json | 28 +++++-----------------------
+ 1 file changed, 5 insertions(+), 23 deletions(-)
+
+diff --git a/camera/camera.json b/camera/camera.json
+index 5c86fc9..1633892 100644
+--- a/camera/camera.json
++++ b/camera/camera.json
+@@ -3,39 +3,21 @@
+   "raw_conf_threshold": 0.5,
+   "nms_conf_threshold": 0.5,
+   "nms_threshold": 0.5,
+-  "show_video": false,
+-  "single_window": false,
+-
+-  "fake": false,
+-  "model_path": "yolov5s.onnx",
+-  "vitisai_config": "vaip_config.json",
+-
+-  "capture_width": 640,
+-  "capture_height": 480,
+-  "capture_fps": 20,
+-  "infer_fps": 5,
+-  "infer_threads": 1,
+-  "detect_hold_ms": 1000,
+-
++  "show_video": true,
++  "single_window": true,
+   "dashcam": {
+     "enabled": false,
+     "record_fps": 20,
+-    "save_dir": "$HOME/dashcam_videos",
++    "save_dir": "/data/dashcam_videos",
+     "segment_duration": 300,
+     "codec": "MJPG",
+     "max_disk_usage_gb": 50
+   },
+-
+   "cameras": [
+     {
+-      "device": "/dev/v4l/by-path/pci-0000:c6:00.4-usb-0:1.3:1.0-video-index0",
++      "device": "/dev/v4l/by-id/usb-LRCP_500W_LRCP_500W_200901010001-video-index0",
+       "sign": 0,
+       "car_detect": 1
+-    },
+-    {
+-      "device": "/dev/v4l/by-path/pci-0000:c6:00.4-usb-0:1.4:1.0-video-index0",
+-      "sign": 1,
+-      "car_detect": 1
+     }
+   ]
+-}
++}
+\ No newline at end of file

@@ -1,0 +1,10 @@
+Import('env', 'arch', 'messaging', 'common', 'visionipc')
+
+# cameradu-compatible decode path: libyuv MJPGToNV12 + FFmpeg MJPEG recorder.
+libs = [common, messaging, visionipc, "yuv", "jpeg", "avformat", "avcodec", "avutil"]
+
+if arch == "x86_64":
+  camera_obj = env.Object([ 'camera.cc', 'camerad.cc', 'dashcam_recorder.cc'])
+  # 产物名 camerad-src：源码是长期事实来源；分发二进制只作回滚。
+  # 使用独立产物名，避免 scons 编译覆盖已分发的 camerad。
+  env.Program('camerad-src', ['main.cc', camera_obj], LIBS=libs)

@@ -6,13 +6,16 @@ from msgq.visionipc import VisionStreamType
 from openpilot.selfdrive.ui import UI_BORDER_SIZE
 from openpilot.selfdrive.ui.carrot_param_cache import BorderParamSnapshot, TimedSnapshotCache, read_border_params
 from openpilot.selfdrive.ui.ui_state import ui_state, UIStatus
+from openpilot.system.hardware import PC
 from openpilot.selfdrive.ui.onroad.alert_renderer import AlertRenderer
+from openpilot.selfdrive.ui.onroad.amap_view import AmapMapView
 from openpilot.selfdrive.ui.onroad.driver_preview import DriverPreview
 from openpilot.selfdrive.ui.onroad.hud_renderer import HudRenderer
 from openpilot.selfdrive.ui.onroad.model_renderer import ModelRenderer
 from openpilot.selfdrive.ui.render_diagnostics import RenderDiagnostics
 from openpilot.selfdrive.ui.overlay_state import OverlayState
 from openpilot.selfdrive.ui.onroad.cameraview import CameraView
+from openpilot.selfdrive.ui.onroad.blindspot_view import BlindSpotMirror
 from openpilot.system.ui.lib.application import gui_app
 from openpilot.system.ui.lib.text_draw import draw_text_ui_style
 from openpilot.common.transformations.camera import DEVICE_CAMERAS, DeviceCameraConfig, view_frame_from_device_frame
@@ -57,6 +60,10 @@ class AugmentedRoadView(CameraView):
     self._hud_renderer._overlay_state = self._overlay_state
     self.alert_renderer = AlertRenderer()
     self.driver_state_renderer = DriverPreview()
+    # 高德地图悬浮小窗（默认左下角，AmapMap* 参数控制）
+    self.amap_map = AmapMapView()
+    # 盲区电子后视镜（cam_blindspot 推流，转向灯/倒挡时显示画中画）
+    self.blindspot = BlindSpotMirror(CameraView)
 
     # debug
     self._pm = messaging.PubMaster(['uiDebug'])
@@ -142,6 +149,17 @@ class AugmentedRoadView(CameraView):
                 self.alert_renderer.get_alert(ui_state.sm) is not None)
     ds_ms = (time.monotonic() - _t) * 1000.0
 
+    # 高德地图悬浮小窗：位于 HUD 之上、盲区画中画之下。
+    # 任何异常都不允许影响整帧渲染（相机画面在其之前已绘制完成）。
+    _t = time.monotonic()
+    try:
+      self.amap_map.render(self._content_rect, ui_state.sm)
+    except Exception:
+      pass
+    hud_ms += (time.monotonic() - _t) * 1000.0
+
+    # 盲区电子后视镜：画中画悬浮在最上层（对齐 111 的 raise() 覆盖导航）
+    self._render_blindspot()
     # Custom UI extension point - add custom overlays here
     # Use self._content_rect for positioning within camera bounds
 
@@ -168,6 +186,10 @@ class AugmentedRoadView(CameraView):
     self._pm.send('uiDebug', msg)
     timing.finish()
 
+  def _render_blindspot(self) -> None:
+    self.blindspot.update(ui_state.sm, time.monotonic())
+    self.blindspot.render(self._content_rect)
+
   def _handle_mouse_press(self, _):
     if not self._hud_renderer.user_interacting() and self._click_callback is not None:
       self._click_callback()
@@ -177,6 +199,10 @@ class AugmentedRoadView(CameraView):
     self._hud_renderer._overlay.close()
     if preview := getattr(self, 'driver_state_renderer', None):
       preview.close()
+    if amap_map := getattr(self, 'amap_map', None):
+      amap_map.close()
+    if blindspot := getattr(self, 'blindspot', None):
+      blindspot.close()
     super().close()
 
   def _handle_mouse_release(self, _):
@@ -192,7 +218,8 @@ class AugmentedRoadView(CameraView):
     rl.draw_rectangle_rounded_lines_ex(border_rect, border_roundness, 10, UI_BORDER_SIZE, border_color)
 
   def _switch_stream_if_needed(self, sm):
-    if sm['selfdriveState'].experimentalMode and WIDE_CAM in self.available_streams:
+    # PC 上按速度自动切广角/窄角；设备上保留上游的实验模式门控
+    if (PC or sm['selfdriveState'].experimentalMode) and WIDE_CAM in self.available_streams:
       v_ego = sm['carState'].vEgo
       if v_ego < WIDE_CAM_MAX_SPEED:
         target = WIDE_CAM
@@ -259,6 +286,9 @@ class AugmentedRoadView(CameraView):
 
     # Calculate max allowed offsets with margins
     margin = 5
+    # 保证 zoom 至少铺满内容区（含钳制余量），避免 PC 宽屏下出现黑边或画面偏移
+    zoom = max(zoom, (w + 2 * margin) / (2 * cx), (h + 2 * margin) / (2 * cy))
+
     max_x_offset = cx * zoom - w / 2 - margin
     max_y_offset = cy * zoom - h / 2 - margin
 
@@ -474,6 +504,8 @@ class AugmentedRoadView(CameraView):
       if sm.alive["liveParameters"]:
         lp = sm["liveParameters"]
         top_right_parts.append(f"SR({lp.steerRatio:.1f},{border_params.custom_sr:.1f})")
+        # 对齐 111 (carrot.cc): SO = Steer Offset 方向盘角度偏移
+        top_right_parts.append(f"SO({lp.angleOffsetAverageDeg:.1f}/{lp.angleOffsetDeg:.1f})")
 
       top_right = ", ".join(top_right_parts)
     except Exception:

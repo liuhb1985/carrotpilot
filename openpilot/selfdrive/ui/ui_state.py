@@ -63,7 +63,10 @@ class UIState:
         "liveParameters",
         "rawAudioData",
         "carrotMan",
+        "blindSpot",
         "carrotNavi",
+        # 手机端投屏过来的导航画面（render/map_main，JPEG）
+        "carrotNaviMedia",
         "peripheralState",
         "liveDelay",
         "liveTorqueParameters",

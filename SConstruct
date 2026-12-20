@@ -75,7 +75,7 @@ if not ffmpeg_shared:
 allowed_system_libs = {
   "EGL", "GLESv2", "GL",
   "Qt5Charts", "Qt5Core", "Qt5Gui", "Qt5Widgets",
-  "dl", "drm", "gbm",  "m", "pthread",
+  "dl", "drm", "gbm",  "m", "pthread", "turbojpeg",
 }
 
 def _resolve_lib(env, name):
@@ -169,6 +169,15 @@ if arch == "Darwin":
   env["_RPATH"] = "${_concat(RPATHPREFIX, RPATH, RPATHSUFFIX, __env__)}"
 if arch != "larch64":
   env['_LIBFLAGS'] = _libflags
+
+# x86_64 SIMD 优化：必须对 *所有* 翻译单元一致地启用。
+# Eigen 会依据是否启用 AVX 自动设置 EIGEN_MAX_ALIGN_BYTES(32 vs 16)；
+# 若跨 TU 混用，则一个 TU 分配、另一个 TU 释放 Eigen 对象时会用错对齐策略而崩溃
+# （sunnypilot locationd_llk 的 SIGSEGV 就是这种 ABI 不一致导致的）。
+# 这里在全局 env 上设置，后续所有 Clone（envCython/env_swaglog/qt_env 等）都会继承。
+if arch == "x86_64":
+  env.Append(CCFLAGS=['-msse4.1', '-mavx2'])
+  env.Append(CXXFLAGS=['-msse4.1', '-mavx2'])
 
 # Arch-specific flags and paths
 if arch == "larch64":
@@ -285,6 +294,7 @@ SConscript(['rednose/SConscript'])
 # Build system services
 SConscript([
   'openpilot/system/loggerd/SConscript',
+  'openpilot/system/sensord/SConscript',
 ])
 
 if arch == "larch64":
@@ -316,6 +326,8 @@ if arch != "larch64":
     'openpilot/tools/replay/SConscript',
     'openpilot/tools/cabana/SConscript',
     'openpilot/tools/jotpluggler/SConscript',
+    'openpilot/tools/webcam/SConscript',
+    'camera/SConscript',
   ])
 
 

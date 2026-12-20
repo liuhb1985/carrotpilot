@@ -3,6 +3,7 @@ from openpilot.cereal import log
 from openpilot.system.ui.widgets.scroller import NavScroller
 from openpilot.selfdrive.ui.mici.widgets.button import BigParamControl, BigMultiParamToggle
 from openpilot.system.ui.lib.application import gui_app
+from openpilot.system.hardware import PC
 from openpilot.selfdrive.ui.layouts.settings.common import restart_needed_callback
 from openpilot.selfdrive.ui.ui_state import ui_state
 
@@ -20,9 +21,11 @@ class TogglesLayoutMici(NavScroller):
     always_on_dm_toggle = BigParamControl("always-on driver monitor", "AlwaysOnDM")
     record_front = BigParamControl("record & upload driver camera", "RecordFront", toggle_callback=restart_needed_callback)
     record_mic = BigParamControl("record & upload mic audio", "RecordAudio", toggle_callback=restart_needed_callback)
+    # 行车记录仪: 0=关闭, 1=广角, 2=长焦(road)
+    dashcam_toggle = BigMultiParamToggle("dashcam camera", "DashcamCamera", ["off", "wide", "tele"])
     enable_openpilot = BigParamControl("enable openpilot", "OpenpilotEnabledToggle", toggle_callback=restart_needed_callback)
 
-    self._scroller.add_widgets([
+    toggles = [
       self._personality_toggle,
       self._experimental_btn,
       is_metric_toggle,
@@ -30,11 +33,12 @@ class TogglesLayoutMici(NavScroller):
       always_on_dm_toggle,
       record_front,
       record_mic,
+      dashcam_toggle,
       enable_openpilot,
-    ])
+    ]
 
     # Toggle lists
-    self._refresh_toggles = (
+    refresh_toggles = [
       ("ExperimentalMode", self._experimental_btn),
       ("IsMetric", is_metric_toggle),
       ("IsLdwEnabled", ldw_toggle),
@@ -42,7 +46,19 @@ class TogglesLayoutMici(NavScroller):
       ("RecordFront", record_front),
       ("RecordAudio", record_mic),
       ("OpenpilotEnabledToggle", enable_openpilot),
-    )
+    ]
+
+    # PC 全屏开关: 立即切换窗口模式，偏好由 gui_app 持久化到 PCFullscreen 参数
+    if PC:
+      self._fullscreen_toggle = BigParamControl("fullscreen", "PCFullscreen",
+                                                toggle_callback=gui_app.set_fullscreen)
+      toggles.append(self._fullscreen_toggle)
+      refresh_toggles.append(("PCFullscreen", self._fullscreen_toggle))
+
+    self._scroller.add_widgets(toggles)
+
+    # Toggle lists
+    self._refresh_toggles = tuple(refresh_toggles)
 
     enable_openpilot.set_enabled(lambda: not ui_state.engaged)
     record_front.set_enabled(False if ui_state.params.get_bool("RecordFrontLock") else (lambda: not ui_state.engaged))

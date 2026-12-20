@@ -4,12 +4,14 @@ import pyray as rl
 from openpilot.cereal import messaging, car, log
 from msgq.visionipc import VisionStreamType
 from openpilot.selfdrive.ui.ui_state import ui_state
+from openpilot.system.hardware import PC
 from openpilot.selfdrive.ui.render_diagnostics import RenderDiagnostics
 from openpilot.selfdrive.ui.overlay_state import OverlayState
 from openpilot.system.ui.lib import native_draw, native_geometry, native_text
 from openpilot.selfdrive.ui.mici.onroad import SIDE_PANEL_WIDTH
 from openpilot.selfdrive.ui.mici.onroad.alert_renderer import AlertRenderer
 from openpilot.selfdrive.ui.onroad.driver_preview import DriverPreview
+from openpilot.selfdrive.ui.onroad.blindspot_view import BlindSpotMirror
 from openpilot.selfdrive.ui.mici.onroad.hud_renderer import HudRenderer
 from openpilot.selfdrive.ui.mici.onroad.model_renderer import ModelRenderer
 from openpilot.selfdrive.ui.mici.onroad.vision_renderer import VisionRenderer
@@ -174,6 +176,8 @@ class AugmentedRoadView(CameraView):
     self._confidence_ball = ConfidenceBall()
     self._side_shown = False  # last frame was settled on this screen while onroad (side column label trigger)
     self._traffic_light = TrafficLight()
+    # 盲区电子后视镜（cam_blindspot）画中画
+    self._blindspot = BlindSpotMirror(CameraView)
     self._offroad_label = UnifiedLabel("start the car to\nuse openpilot", 54, FontWeight.DISPLAY,
                                        text_color=rl.Color(255, 255, 255, int(255 * 0.9)),
                                        alignment=TextAlignment.CENTER,
@@ -298,6 +302,12 @@ class AugmentedRoadView(CameraView):
       self._alert_renderer.render(self._content_rect)
       alert_ms += (time.monotonic() - _t) * 1000.0
 
+    # 盲区电子后视镜：转向灯/倒挡时悬浮在最上层
+    _t = time.monotonic()
+    self._blindspot.update(ui_state.sm, _t)
+    self._blindspot.render(self._content_rect)
+    extras_ms += (time.monotonic() - _t) * 1000.0
+
     # Draw fake rounded border
     _t = time.monotonic()
     rl.draw_rectangle_rounded_lines_ex(self._content_rect, 0.2 * 1.02, 10, 50, rl.BLACK)
@@ -359,6 +369,8 @@ class AugmentedRoadView(CameraView):
     self._hud_renderer._overlay.close()
     if preview := getattr(self, '_driver_state_renderer', None):
       preview.close()
+    if blindspot := getattr(self, '_blindspot', None):
+      blindspot.close()
     super().close()
 
   def _road_view_mode(self):
@@ -367,7 +379,8 @@ class AugmentedRoadView(CameraView):
     return max(0, min(ui_state.show_model_view, 3))
 
   def _switch_stream_if_needed(self, sm):
-    if sm['selfdriveState'].experimentalMode and WIDE_CAM in self.available_streams:
+    # PC 上按速度自动切广角/窄角；设备上保留上游的实验模式门控
+    if (PC or sm['selfdriveState'].experimentalMode) and WIDE_CAM in self.available_streams:
       v_ego = sm['carState'].vEgo
       if v_ego < WIDE_CAM_MAX_SPEED:
         target = WIDE_CAM
@@ -439,6 +452,11 @@ class AugmentedRoadView(CameraView):
     x, y = self._content_rect.x, self._content_rect.y
     w, h = self._content_rect.width, self._content_rect.height
     cx, cy = intrinsic[0, 2], intrinsic[1, 2]
+
+    # 画面按 zoom*2*cx x zoom*2*cy 的帧像素尺寸绘制；画布比它大时铺不满，
+    # 且 max_x/y_offset 钳制值变负导致 clip 恒返回负值、画面偏向一侧。
+    # 保证 zoom 至少铺满内容区，消除单侧黑边和缺角。
+    zoom = max(zoom, w / (2 * cx), h / (2 * cy))
 
     # Calculate max allowed offsets with margins
     margin = 5

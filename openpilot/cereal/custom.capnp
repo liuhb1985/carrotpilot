@@ -234,6 +234,19 @@ struct CarrotNaviMedia @0xf35cc4560bbf6ec2 {
 struct CustomReserved3 @0xda96579883444c35 {
 }
 
+struct BlindSpotState @0x8f2c5b7a1e6d4309 {
+	# cam_blindspot side-camera blind spot detection (electronic rear view mirror).
+	# leftBlind/rightBlind are the debounced detection results for the ROI of each side.
+	leftBlind @0 :Bool;
+	rightBlind @1 :Bool;
+	# valid flags are true while the corresponding side camera is streaming fresh frames
+	leftValid @2 :Bool;
+	rightValid @3 :Bool;
+	# detection is false when the process only mirrors video (no model loaded)
+	detectionEnabled @4 :Bool;
+	source @5 :Text;
+}
+
 struct CustomReserved4 @0x80ae746ee2596b11 {
 }
 

@@ -36,6 +36,15 @@ __pycache__/
 *.os-*
 *.so
 *.a
+# CH347T sensord：新编译产物不入库，历史回退二进制随仓库分发
+# CH347 sensord：ch347t 为随仓库分发的二进制，ch347t-src 为源码编译产物（忽略）
+/openpilot/system/sensord/ch347t-src
+# CH347 厂商动态库随仓库分发，供 install_ch347.sh 按架构安装
+!third_party/ch347/lib/*/dynamic/libch347.so
+# libyuv 预编译静态库需要随仓库分发：部分构建机没有 cmake，无法本地生成
+!third_party/libyuv/*/lib/libyuv.a
+# webcam C++ 二进制：camerad 为随仓库分发的二进制，camerad-src 为源码编译产物（忽略）
+/openpilot/tools/webcam/camerad-src
 *.clb
 *.class
 *.pyxbldc
@@ -61,6 +70,11 @@ selfdrive/test/longitudinal_maneuvers/out
 selfdrive/car/tests/cars_dump
 system/camerad/camerad
 system/camerad/test/ae_gray_test
+camera/cam_blindspot
+camera/dashcam_videos/
+# YOLO 模型体积较大，默认模型随仓库提供；其他模型仍按需外部拷入
+camera/*.onnx
+!camera/yolov5s.onnx
 
 notebooks
 hyperthneed

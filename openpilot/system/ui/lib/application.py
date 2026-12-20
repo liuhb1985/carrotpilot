@@ -23,7 +23,10 @@ from openpilot.common.basedir import BASEDIR
 from openpilot.common.swaglog import cloudlog
 from openpilot.system.hardware import HARDWARE, PC
 from openpilot.system.ui.lib.display_calibration import display_calibration
+from openpilot.common.params import Params
 from openpilot.system.ui.lib.multilang import multilang
+from openpilot.system.ui.lib import evdev_touch
+from openpilot.system.ui.lib.evdev_touch import EvdevTouch
 from openpilot.common.realtime import Ratekeeper
 import datetime
 
@@ -35,6 +38,13 @@ FPS_CRITICAL_THRESHOLD = 0.5  # Critical threshold for triggering strict actions
 MOUSE_THREAD_RATE = 140  # touch controller runs at 140Hz
 MAX_TOUCH_SLOTS = 2
 TOUCH_HISTORY_TIMEOUT = 3.0  # Seconds before touch points fade out
+
+# 设备(comma)参考逻辑分辨率，等价旧版 Qt 的 DEVICE_SCREEN_SIZE
+DEVICE_SCREEN_SIZE = (2160, 1080)
+# FULLSCREEN: 未设置 = 按显示器分辨率自动判断; "1" = 强制全屏; "0" = 强制窗口(仅 PC 有效)
+FULLSCREEN = os.getenv("FULLSCREEN")
+# PC 全屏偏好的持久化参数键(在 UI 设置菜单里切换)
+FULLSCREEN_PARAM = "PCFullscreen"
 
 TOUCH_EVENT_DEVICE = "/dev/input/by-path/platform-894000.i2c-event"
 EVENT_FORMAT = "llHHi"
@@ -109,6 +119,23 @@ ASSETS_DIR = Path(BASEDIR) / "openpilot" / "selfdrive" / "assets"
 FONT_DIR = ASSETS_DIR.joinpath("fonts")
 FONT_SOURCE_EXTS = (".ttf", ".otf")
 
+# CJK 回退字体（移植自 sunnypilot-pc）：OpFont 内置完整中文字形。
+# .fnt 图集只烘焙了 .po 里出现过的字符，.po 之外的文字（硬编码告警、设置项、
+# 导航/雷达标签等）会缺字不显示；这里改为运行时从 .otf 加载，字符集取
+# 当前语言 .po + 硬编码中文源码，覆盖更完整。
+CJK_FALLBACK_LANGUAGES = ("zh-CHS", "zh-CHT")
+CJK_TEXT_GLOBS = (
+  "openpilot/selfdrive/selfdrived/events.py",
+  "openpilot/selfdrive/carrot_settings.json",
+  "openpilot/selfdrive/carrot/carrot_serv.py",
+  "openpilot/selfdrive/carrot/server/services/*.py",
+  "openpilot/selfdrive/ui/onroad/*.py",
+  "openpilot/selfdrive/ui/mici/onroad/*.py",
+  "openpilot/selfdrive/ui/mici/layouts/*.py",
+  "openpilot/selfdrive/ui/mici/layouts/settings/*.py",
+  "openpilot/selfdrive/ui/layouts/settings/*.py",
+)
+
 
 class FontWeight(StrEnum):
   NORMAL = "Inter-Regular.fnt" if BIG_UI else "Inter-Medium.fnt"
@@ -117,6 +144,10 @@ class FontWeight(StrEnum):
   SEMI_BOLD = "Inter-SemiBold.fnt"
   PRETENDARD = "Pretendard-SemiBold.fnt"
   UNIFONT = "unifont.fnt"
+
+  # 中文/日文/韩文/泰文回退字体：直接加载 OpFont-Regular.otf（含 CJK 字形），
+  # 仅在 requires_unifont() 的语言下启用，避免常驻大字体纹理
+  CJK = "OpFont-Regular.otf"
 
   # Small UI fonts
   DISPLAY_REGULAR = "Inter-Regular.fnt"
@@ -145,6 +176,10 @@ def font_fallback(font: rl.Font, text: str | bytes | None = None) -> rl.Font:
   if not gui_app.has_font(FontWeight.DISPLAY):
     return font
   if multilang.requires_unifont():
+    # 中文优先用 OpFont（含完整中文字形，字符集覆盖 .po 之外的硬编码中文）；
+    # 日/韩/泰仍走原 KaiGen 图集，避免韩文/泰文字形缺失
+    if multilang.language in CJK_FALLBACK_LANGUAGES and gui_app.has_font(FontWeight.CJK):
+      return gui_app.font(FontWeight.CJK)
     return gui_app.font(FontWeight.DISPLAY)
   if isinstance(text, bytes):
     text = text.decode("utf-8", errors="replace")
@@ -175,8 +210,9 @@ class MouseEvent(NamedTuple):
 
 
 class MouseState:
-  def __init__(self, scale: float = 1.0):
+  def __init__(self, scale: float = 1.0, offset: tuple[float, float] = (0.0, 0.0)):
     self._scale = scale
+    self._offset = offset
     self._events: deque[MouseEvent] = deque(maxlen=MOUSE_THREAD_RATE)  # bound event list
     self._prev_mouse_event: list[MouseEvent | None] = [None] * MAX_TOUCH_SLOTS
 
@@ -184,10 +220,32 @@ class MouseState:
     self._cur_slot = 0
     self._saw_mt = False
 
+    # PC 上 raylib 的触摸接口只是 GLFW 的鼠标：窗口系统不把触摸设备仿真成
+    # 指针时界面完全收不到触摸。这里直接读内核 evdev，读不到设备再退回鼠标。
+    self._evdev: EvdevTouch | None = None
+    # 触摸被系统仿真成指针时会重复产生一套鼠标事件，手指按下期间全部丢弃
+    self._proxy_suppressed = False
+    self._proxy_prev: MouseEvent | None = None
+    if PC and os.name == "posix" and evdev_touch.ENABLED:
+      try:
+        self._evdev = EvdevTouch(scale, offset, MAX_TOUCH_SLOTS, self._push_event)
+      except Exception as e:
+        self._evdev = None
+        # 这段说明决定了触摸能不能用，除了写日志也要打到终端，否则只会静默退回鼠标
+        cloudlog.warning(f"mouse: evdev 触摸不可用({e})，使用 raylib 鼠标")
+        print(f"[evdev-touch] 触摸后端未启用: {e}", file=sys.stderr, flush=True)
+
     self._rk = Ratekeeper(MOUSE_THREAD_RATE, print_delay_threshold=None)
     self._lock = threading.Lock()
     self._exit_event = threading.Event()
     self._thread = None
+
+  def set_transform(self, scale: float, offset: tuple[float, float]) -> None:
+    # 全屏切换后更新缩放与居中偏移(触摸坐标由原始窗口像素换算到逻辑坐标)
+    self._scale = scale
+    self._offset = offset
+    if self._evdev is not None:
+      self._evdev.set_transform(scale, offset)
 
   def get_events(self) -> list[MouseEvent]:
     with self._lock:
@@ -195,13 +253,27 @@ class MouseState:
       self._events.clear()
     return events
 
+  def _push_event(self, x: float, y: float, slot: int, left_pressed: bool,
+                  left_released: bool, left_down: bool, t: float) -> None:
+    # evdev 触摸线程回调：坐标已是逻辑坐标，直接入队（供渲染循环取用）
+    with self._lock:
+      self._events.append(MouseEvent(MousePos(x, y), slot, left_pressed, left_released, left_down, t))
+
   def start(self):
+    if PC:
+      # 桌面端不跑鼠标线程：evdev 触摸在自己的线程里读，鼠标由渲染循环轮询
+      if self._evdev is not None:
+        self._evdev.start()
+      self._sync_evdev_geometry()
+      return
     self._exit_event.clear()
     if self._thread is None or not self._thread.is_alive():
       self._thread = threading.Thread(target=self._run_thread, daemon=True)
       self._thread.start()
 
   def stop(self):
+    if self._evdev is not None:
+      self._evdev.stop()
     self._exit_event.set()
     if self._thread is not None and self._thread.is_alive():
       self._thread.join()
@@ -251,8 +323,68 @@ class MouseState:
           self._append_event(slot, self._slot_active[slot])
 
   def _handle_mouse_event(self):
+    if PC:
+      # 桌面端统一走鼠标代理：有 evdev 触摸时它只处理物理鼠标，
+      # 没有触摸设备时它就是唯一输入（raylib 的触摸接口在桌面并不可靠）
+      self._sync_evdev_geometry()
+      self._poll_mouse_proxy()
+      return
     for slot in range(MAX_TOUCH_SLOTS):
       self._append_event(slot, rl.is_mouse_button_down(slot))
+
+  def _sync_evdev_geometry(self):
+    """把显示器分辨率与窗口位置同步给 evdev：触摸屏覆盖整个显示器，
+    UI 窗口只占其中一块或居中留黑边，触摸才能像鼠标一样映射到逻辑坐标。"""
+    if self._evdev is None:
+      return
+    try:
+      display_w, display_h = rl.get_monitor_width(0), rl.get_monitor_height(0)
+      if rl.is_window_fullscreen():
+        # 全屏时窗口铺满显示器，只剩居中黑边偏移
+        win_x, win_y = 0, 0
+      else:
+        pos = rl.get_window_position()
+        win_x, win_y = int(pos.x), int(pos.y)
+      self._evdev.set_geometry(display_w, display_h, win_x, win_y)
+    except Exception:
+      pass
+
+  def _poll_mouse_proxy(self):
+    """桌面端鼠标输入，占用 slot 0。
+
+    只在按键按下期间产生事件，静置的光标不产生任何事件；如果系统把触摸
+    仿真成指针，手指按下期间这套鼠标事件会被丢弃，避免同一次触摸产生
+    两份互相干扰的事件（滑动速度会被算坏）。
+    """
+    try:
+      down = rl.is_mouse_button_down(0)
+    except Exception:
+      return
+
+    if self._evdev is not None and self._evdev.touch_active:
+      self._proxy_suppressed = self._proxy_suppressed or down
+      return
+    if self._proxy_suppressed:
+      # 这套鼠标事件来自触摸仿真，连稍后到达的释放一起丢掉
+      if not down:
+        self._proxy_suppressed = False
+        self._proxy_prev = None
+      return
+
+    prev = self._proxy_prev
+    prev_down = prev.left_down if prev is not None else False
+    if not (down or prev_down):
+      return
+
+    # set_mouse_scale/set_mouse_offset 已在建窗口时设置，这里已是逻辑坐标，
+    # 不要再除一次 _scale，否则点击会偏移。
+    mouse_pos = rl.get_mouse_position()
+    ev = MouseEvent(MousePos(mouse_pos.x, mouse_pos.y), 0, down and not prev_down,
+                    prev_down and not down, down, time.monotonic())
+    if prev is None or ev[:-1] != prev[:-1]:
+      with self._lock:
+        self._events.append(ev)
+      self._proxy_prev = ev
 
   def _append_event(self, slot: int, down: bool) -> None:
     prev = self._prev_mouse_event[slot]
@@ -262,8 +394,9 @@ class MouseState:
 
     if down:
       mouse_pos = rl.get_touch_position(slot)
-      x = mouse_pos.x / self._scale if self._scale != 1.0 else mouse_pos.x
-      y = mouse_pos.y / self._scale if self._scale != 1.0 else mouse_pos.y
+      # 触摸坐标为原始窗口像素: 先减去居中偏移, 再按缩放换算到逻辑坐标
+      x = (mouse_pos.x - self._offset[0]) / self._scale if self._scale != 1.0 else mouse_pos.x - self._offset[0]
+      y = (mouse_pos.y - self._offset[1]) / self._scale if self._scale != 1.0 else mouse_pos.y - self._offset[1]
       pos = MousePos(x, y)
     else:
       pos = prev.pos if prev is not None else MousePos(0.0, 0.0)
@@ -306,16 +439,19 @@ class GuiApplication:
     self._width = width if width is not None else GuiApplication._default_width()
     self._height = height if height is not None else GuiApplication._default_height()
 
-    if PC and os.getenv("SCALE") is None:
-      self._scale = self._calculate_auto_scale()
-    else:
-      self._scale = SCALE
+    # PC 全屏偏好与显示器尺寸需要在计算缩放前确定
+    self._monitor_size: tuple[int, int] | None = self._get_monitor_size() if PC else None
+    self._fullscreen = self._resolve_fullscreen()
 
-    # Scale, then ensure dimensions are even
-    self._scaled_width = int(self._width * self._scale)
-    self._scaled_height = int(self._height * self._scale)
-    self._scaled_width += self._scaled_width % 2
-    self._scaled_height += self._scaled_height % 2
+    # 计算缩放、缩放后尺寸以及逻辑画布尺寸(全屏时画布保持设计分辨率，黑边居中)
+    self._scale = 1.0
+    self._scaled_width = 0
+    self._scaled_height = 0
+    self._canvas_width = self._width
+    self._canvas_height = self._height
+    self._offset_x = 0.0
+    self._offset_y = 0.0
+    self._recompute_layout()
 
     self._render_texture: rl.RenderTexture | None = None
     self._burn_in_shader: rl.Shader | None = None
@@ -332,7 +468,7 @@ class GuiApplication:
     self._nav_stack_ticks: list[Callable[[], None]] = []
     self._nav_stack_widgets_to_render = 1 if self.big_ui() else 2
 
-    self._mouse = MouseState(self._scale)
+    self._mouse = MouseState(self._scale, (self._offset_x, self._offset_y))
     self._mouse_events: list[MouseEvent] = []
     self._last_mouse_event: MouseEvent = MouseEvent(MousePos(0, 0), 0, False, False, False, 0.0)
 
@@ -392,7 +528,7 @@ class GuiApplication:
 
   def _ensure_render_texture_for_recording(self):
     if self._render_texture is None:
-      self._render_texture = rl.load_render_texture(self._width, self._height)
+      self._render_texture = rl.load_render_texture(self._canvas_width, self._canvas_height)
       rl.set_texture_filter(self._render_texture.texture, rl.TextureFilter.TEXTURE_FILTER_BILINEAR)
 
   def _release_unused_render_texture(self):
@@ -424,7 +560,7 @@ class GuiApplication:
       "-nostats",
       "-f", "rawvideo",
       "-pix_fmt", "rgba",
-      "-s", f"{self._width}x{self._height}",
+      "-s", f"{self._canvas_width}x{self._canvas_height}",
       "-r", f"{capture_fps:g}",
       "-i", "pipe:0",
       "-vf", "vflip,format=yuv420p",
@@ -517,17 +653,23 @@ class GuiApplication:
       flags = rl.ConfigFlags.FLAG_MSAA_4X_HINT
       if ENABLE_VSYNC:
         flags |= rl.ConfigFlags.FLAG_VSYNC_HINT
+      if self._fullscreen:
+        flags |= rl.ConfigFlags.FLAG_FULLSCREEN_MODE
       rl.set_config_flags(flags)
 
+      # 全屏时用显示器原生分辨率建窗口，避免 GLFW 按请求尺寸去切换显示模式
+      win_w, win_h = self._monitor_size if self._fullscreen else (self._scaled_width, self._scaled_height)
       with display_calibration(HARDWARE) as calibrated:
         if calibrated:
           cloudlog.info("C3X: using AGNOS display calibration, skipping the raylib color shader")
-        rl.init_window(self._scaled_width, self._scaled_height, title)
+        rl.init_window(win_w, win_h, title)
       self._read_framebuffer = _make_framebuffer_reader()
 
-      needs_render_texture = self._scale != 1.0 or BURN_IN_MODE or RECORD
+      needs_render_texture = self._scale != 1.0 or BURN_IN_MODE or RECORD or self._fullscreen
       if self._scale != 1.0:
         rl.set_mouse_scale(1 / self._scale, 1 / self._scale)
+      if self._offset_x != 0.0 or self._offset_y != 0.0:
+        rl.set_mouse_offset(int(round(-self._offset_x)), int(round(-self._offset_y)))
       if needs_render_texture:
         self._render_texture = rl.load_render_texture(self._scaled_width, self._scaled_height)
         rl.set_texture_filter(self._render_texture.texture, rl.TextureFilter.TEXTURE_FILTER_BILINEAR)
@@ -573,8 +715,8 @@ class GuiApplication:
       if BURN_IN_MODE and self._burn_in_shader is None:
         self._burn_in_shader = rl.load_shader_from_memory(BURN_IN_VERTEX_SHADER, BURN_IN_FRAGMENT_SHADER)
 
-      if not PC:
-        self._mouse.start()
+      # PC 上 start() 只拉起 evdev 触摸线程，鼠标仍由渲染循环轮询
+      self._mouse.start()
 
   @contextmanager
   def _startup_profile_context(self):
@@ -862,8 +1004,7 @@ class GuiApplication:
       rl.unload_shader(self._burn_in_shader)
       self._burn_in_shader = None
 
-    if not PC:
-      self._mouse.stop()
+    self._mouse.stop()
 
     self.close_ffmpeg()
 
@@ -940,7 +1081,7 @@ class GuiApplication:
           rl.begin_drawing()
           rl.clear_background(rl.BLACK)
           src_rect = rl.Rectangle(0, 0, float(self._scaled_width), -float(self._scaled_height))
-          dst_rect = rl.Rectangle(0, 0, float(self._scaled_width), float(self._scaled_height))
+          dst_rect = rl.Rectangle(float(self._offset_x), float(self._offset_y), float(self._scaled_width), float(self._scaled_height))
           texture = render_texture.texture
           if texture:
             if BURN_IN_MODE and self._burn_in_shader:
@@ -996,16 +1137,21 @@ class GuiApplication:
 
   @property
   def width(self):
-    return self._width
+    # 逻辑画布宽度: 全屏时仍为 UI 设计分辨率，屏幕剩余空间居中留黑
+    return self._canvas_width
 
   @property
   def height(self):
-    return self._height
+    return self._canvas_height
 
   def _load_fonts(self, font_weights: Iterable[FontWeight] | None = None):
     # Bootstrap UIs run before SCons has generated the large multilingual font
     # atlases. Let them load only the small set they actually render.
-    weights = tuple(FontWeight) if font_weights is None else tuple(dict.fromkeys((FontWeight.NORMAL, *font_weights)))
+    if font_weights is None:
+      # CJK 回退字体纹理较大，只在中文语言下加载
+      weights = tuple(fw for fw in FontWeight if fw != FontWeight.CJK or multilang.language in CJK_FALLBACK_LANGUAGES)
+    else:
+      weights = tuple(dict.fromkeys((FontWeight.NORMAL, *font_weights)))
     for fw in weights:
       fnt_path = FONT_DIR / fw
       font_path = self._resolve_font_path(fnt_path)
@@ -1035,7 +1181,12 @@ class GuiApplication:
       return rl.load_font(font_path.as_posix())
 
     try:
-      font_size = 16 if font_weight == FontWeight.UNIFONT else 48 if font_weight == FontWeight.DISPLAY else 200
+      if font_weight == FontWeight.UNIFONT:
+        font_size = 16
+      elif font_weight in (FontWeight.DISPLAY, FontWeight.CJK):
+        font_size = 48
+      else:
+        font_size = 200
       codepoints = self._font_codepoints(font_weight)
       cp_buffer = rl.ffi.new("int[]", codepoints)
       cp_ptr = rl.ffi.cast("int *", cp_buffer)
@@ -1048,13 +1199,38 @@ class GuiApplication:
     codepoints = set(range(32, 127))
     # Match the common symbols in the generated atlases (fonts/process.py).
     codepoints.update(map(ord, "–‑✓×°§•X⚙✕◀▶✔⌫⇧␣○●↳çêüñ–‑✓×°§•€£¥"))
-    if font_weight in (FontWeight.DISPLAY, FontWeight.UNIFONT):
+    if font_weight == FontWeight.CJK:
+      # 只烘焙实际用到的字符（当前语言 .po + 硬编码中文源码），
+      # 比整段 CJK 码位省纹理，且覆盖 .po 之外的文字
+      codepoints.update(self._cjk_codepoints())
+    elif font_weight in (FontWeight.DISPLAY, FontWeight.UNIFONT):
       codepoints.update(range(0xAC00, 0xD7A4))
       codepoints.update(range(0x1100, 0x1200))
       codepoints.update(range(0x3130, 0x3190))
       codepoints.update(range(0x4E00, 0xA000))
       codepoints.update(range(0x3400, 0x4DC0))
     return sorted(codepoints)
+
+  @staticmethod
+  def _cjk_codepoints() -> list[int]:
+    """中文 .po（简繁）与代码里硬编码中文用到的全部码位。"""
+    chars: set[str] = set()
+    po_dir = Path(BASEDIR) / "openpilot" / "selfdrive" / "ui" / "translations"
+    for lang in CJK_FALLBACK_LANGUAGES:
+      po_path = po_dir / f"app_{lang}.po"
+      try:
+        chars.update(po_path.read_text(encoding="utf-8"))
+      except OSError:
+        cloudlog.warning(f"CJK fallback: translation file missing: {po_path}")
+
+    root = Path(BASEDIR)
+    for pattern in CJK_TEXT_GLOBS:
+      for path in root.glob(pattern):
+        try:
+          chars.update(path.read_text(encoding="utf-8"))
+        except OSError:
+          continue
+    return sorted({ord(c) for c in chars if 32 <= ord(c) <= 0xFFFF})
 
   @staticmethod
   def _font_texture_valid(font: rl.Font) -> bool:
@@ -1156,7 +1332,8 @@ class GuiApplication:
     for mouse_event in self._mouse_events:
       if mouse_event.left_pressed:
         self._mouse_history.clear()
-      self._mouse_history.append(MousePosWithTime(mouse_event.pos.x * self._scale, mouse_event.pos.y * self._scale, current_time))
+      self._mouse_history.append(MousePosWithTime(mouse_event.pos.x * self._scale + self._offset_x,
+                                                  mouse_event.pos.y * self._scale + self._offset_y, current_time))
 
     # Remove old touch points that exceed the timeout
     while self._mouse_history and (current_time - self._mouse_history[0].t) > TOUCH_HISTORY_TIMEOUT:
@@ -1203,16 +1380,139 @@ class GuiApplication:
     sys.exit(0)
 
   def _calculate_auto_scale(self) -> float:
-     # Create temporary window to query monitor info
-    rl.init_window(1, 1, "")
-    w, h = rl.get_monitor_width(0), rl.get_monitor_height(0)
-    rl.close_window()
+    monitor_size = getattr(self, "_monitor_size", None)
+    if monitor_size is not None:
+      w, h = monitor_size
+    else:
+      w, h = self._get_monitor_size()
 
     if w == 0 or h == 0 or (w >= self._width and h >= self._height):
       return 1.0
 
     # Apply 0.95 factor for window decorations/taskbar margin
     return max(0.3, min(w / self._width, h / self._height) * 0.95)
+
+  @staticmethod
+  def _get_monitor_size() -> tuple[int, int]:
+    # 查询显示器当前分辨率; 若窗口尚未创建, 先建一个临时窗口再关闭
+    if rl.is_window_ready():
+      return (rl.get_monitor_width(0), rl.get_monitor_height(0))
+    rl.init_window(1, 1, "")
+    size = (rl.get_monitor_width(0), rl.get_monitor_height(0))
+    rl.close_window()
+    return size
+
+  @staticmethod
+  def _read_stored_fullscreen() -> bool | None:
+    # 读取用户在设置里持久化的全屏偏好; 未设置或参数键不可用时返回 None
+    try:
+      params = Params()
+      if params.get(FULLSCREEN_PARAM) is None:
+        return None
+      return params.get_bool(FULLSCREEN_PARAM)
+    except Exception:
+      return None
+
+  def _resolve_fullscreen(self) -> bool:
+    if not PC:
+      return False
+    if FULLSCREEN is not None:
+      return FULLSCREEN == "1"
+    stored = self._read_stored_fullscreen()
+    if stored is not None:
+      return stored
+    if os.getenv("SCALE") is not None:
+      return False
+    assert self._monitor_size is not None
+    return self._monitor_size[0] < self._width or self._monitor_size[1] < self._height
+
+  def _recompute_layout(self) -> None:
+    # 根据当前全屏状态重算缩放、缩放后尺寸与逻辑画布尺寸
+    if self._fullscreen:
+      if self._monitor_size is None:
+        self._monitor_size = self._get_monitor_size()
+      # 全屏时忽略 SCALE，按显示器做等比缩放(取小的，保证 UI 设计分辨率完整可见)
+      self._scale = max(0.3, min(self._monitor_size[0] / self._width, self._monitor_size[1] / self._height))
+      # 逻辑画布保持 UI 设计分辨率，不随屏幕比例扩展：
+      # 屏幕多出来的空间按黑边(letterbox)居中留出，内容不做自适应重排
+      self._canvas_width = self._width
+      self._canvas_height = self._height
+    elif PC and os.getenv("SCALE") is None:
+      self._scale = self._calculate_auto_scale()
+      self._canvas_width = self._width
+      self._canvas_height = self._height
+    else:
+      self._scale = SCALE
+      self._canvas_width = self._width
+      self._canvas_height = self._height
+
+    # Scale, then ensure dimensions are even
+    self._scaled_width = int(self._canvas_width * self._scale)
+    self._scaled_height = int(self._canvas_height * self._scale)
+    self._scaled_width += self._scaled_width % 2
+    self._scaled_height += self._scaled_height % 2
+
+    # 全屏时缩放后的画布在屏幕内居中，四周留黑；窗口模式无偏移
+    if self._fullscreen and self._monitor_size is not None:
+      self._offset_x = max(0.0, (self._monitor_size[0] - self._scaled_width) / 2.0)
+      self._offset_y = max(0.0, (self._monitor_size[1] - self._scaled_height) / 2.0)
+    else:
+      self._offset_x = 0.0
+      self._offset_y = 0.0
+
+  @property
+  def fullscreen(self) -> bool:
+    return self._fullscreen
+
+  def set_fullscreen(self, enabled: bool) -> None:
+    """运行时切换全屏(仅 PC)，并持久化用户选择。"""
+    if not PC:
+      return
+
+    enabled = bool(enabled)
+    self._persist_fullscreen(enabled)
+    if enabled == self._fullscreen:
+      return
+
+    self._fullscreen = enabled
+    if not rl.is_window_ready():
+      self._recompute_layout()
+      return
+
+    # 应用 raylib 窗口状态(使用显示器当前分辨率，不会改变显示模式)
+    if enabled:
+      rl.set_window_state(rl.ConfigFlags.FLAG_FULLSCREEN_MODE)
+    else:
+      rl.clear_window_state(rl.ConfigFlags.FLAG_FULLSCREEN_MODE)
+
+    self._monitor_size = self._get_monitor_size()
+    self._recompute_layout()
+    self._apply_window_resources()
+
+  def _apply_window_resources(self) -> None:
+    # 全屏切换后重建渲染纹理并重新应用鼠标缩放/偏移(raylib 切换全屏会重置鼠标缩放)
+    if self._render_texture is not None:
+      rl.unload_render_texture(self._render_texture)
+      self._render_texture = None
+
+    needs_render_texture = self._scale != 1.0 or BURN_IN_MODE or RECORD or self._fullscreen
+    if needs_render_texture:
+      self._render_texture = rl.load_render_texture(self._scaled_width, self._scaled_height)
+      rl.set_texture_filter(self._render_texture.texture, rl.TextureFilter.TEXTURE_FILTER_BILINEAR)
+
+    # 回到窗口模式时确保窗口尺寸与缩放后尺寸一致
+    if not self._fullscreen:
+      rl.set_window_size(self._scaled_width, self._scaled_height)
+
+    rl.set_mouse_scale(1 / self._scale, 1 / self._scale)
+    rl.set_mouse_offset(int(round(-self._offset_x)), int(round(-self._offset_y)))
+    self._mouse.set_transform(self._scale, (self._offset_x, self._offset_y))
+
+  def _persist_fullscreen(self, enabled: bool) -> None:
+    try:
+      Params().put_bool(FULLSCREEN_PARAM, enabled)
+    except Exception:
+      pass
 
   @staticmethod
   def _default_width() -> int:

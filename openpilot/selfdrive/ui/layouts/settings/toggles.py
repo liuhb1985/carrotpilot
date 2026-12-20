@@ -7,6 +7,7 @@ from openpilot.system.ui.widgets.confirm_dialog import ConfirmDialog
 from openpilot.system.ui.lib.application import gui_app
 from openpilot.system.ui.lib.multilang import tr, tr_noop
 from openpilot.system.ui.widgets import DialogResult
+from openpilot.system.hardware import PC
 from openpilot.selfdrive.ui.ui_state import ui_state
 
 PERSONALITY_TO_INT = log.LongitudinalPersonality.schema.enumerants
@@ -31,6 +32,7 @@ DESCRIPTIONS = {
   'RecordFront': tr_noop("Upload data from the driver facing camera and help improve the driver monitoring algorithm."),
   "IsMetric": tr_noop("Display speed in km/h instead of mph."),
   "RecordAudio": tr_noop("Record and store microphone audio while driving. The audio will be included in the dashcam video in comma connect."),
+  "DashcamCamera": tr_noop("行车记录仪录制的摄像头：0=关闭，1=广角，2=长焦。即时生效，无需重启。"),
 }
 
 
@@ -92,6 +94,15 @@ class TogglesLayout(Widget):
       ),
     }
 
+    # PC 全屏开关: 切换后立即生效，偏好由 gui_app 持久化到 PCFullscreen 参数
+    if PC:
+      self._toggle_defs["PCFullscreen"] = (
+        lambda: tr("UI Fullscreen"),
+        tr_noop("界面全屏显示，仅 PC 可用。"),
+        "settings.png",
+        False,
+      )
+
     self._long_personality_setting = multiple_button_item(
       lambda: tr("Driving Personality"),
       lambda: tr(DESCRIPTIONS["LongitudinalPersonality"]),
@@ -100,6 +111,17 @@ class TogglesLayout(Widget):
       callback=self._set_longitudinal_personality,
       selected_index=self._params.get("LongitudinalPersonality", return_default=True),
       icon="speed_limit.png"
+    )
+
+    # 行车记录仪摄像头选择: 0=关闭, 1=广角, 2=长焦(road)，即时生效
+    self._dashcam_camera_setting = multiple_button_item(
+      lambda: tr("Dashcam Camera"),
+      lambda: tr(DESCRIPTIONS["DashcamCamera"]),
+      buttons=[lambda: tr("关闭"), lambda: tr("广角"), lambda: tr("长焦")],
+      button_width=255,
+      callback=self._set_dashcam_camera,
+      selected_index=self._params.get("DashcamCamera", return_default=True) or 0,
+      icon="road.png"
     )
 
     self._toggles = {}
@@ -134,6 +156,9 @@ class TogglesLayout(Widget):
       # insert longitudinal personality after NDOG toggle
       if param == "DisengageOnAccelerator":
         self._toggles["LongitudinalPersonality"] = self._long_personality_setting
+
+    # 行车记录仪三档选择器放在 personality 之后
+    self._toggles["DashcamCamera"] = self._dashcam_camera_setting
 
     self._update_experimental_mode_icon()
     self._scroller = Scroller(list(self._toggles.values()), line_separator=True, spacing=0)
@@ -238,8 +263,13 @@ class TogglesLayout(Widget):
       return
 
     self._params.put_bool(param, state)
+    if param == "PCFullscreen":
+      gui_app.set_fullscreen(state)
     if self._toggle_defs[param][3]:
       self._params.put_bool("OnroadCycleRequested", True)
 
   def _set_longitudinal_personality(self, button_index: int):
     self._params.put("LongitudinalPersonality", button_index)
+
+  def _set_dashcam_camera(self, button_index: int):
+    self._params.put("DashcamCamera", button_index)

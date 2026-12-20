@@ -1,0 +1,160 @@
+diff --git a/.gitignore b/.gitignore
+index 13ff770..31bb0d1 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -36,8 +36,15 @@ __pycache__/
+ *.os-*
+ *.so
+ *.a
++# CH347T sensord：新编译产物不入库，历史回退二进制随仓库分发
++# CH347 sensord：ch347t 为随仓库分发的二进制，ch347t-src 为源码编译产物（忽略）
++/openpilot/system/sensord/ch347t-src
++# CH347 厂商动态库随仓库分发，供 install_ch347.sh 按架构安装
++!third_party/ch347/lib/*/dynamic/libch347.so
+ # libyuv 预编译静态库需要随仓库分发：部分构建机没有 cmake，无法本地生成
+ !third_party/libyuv/*/lib/libyuv.a
++# webcam C++ 二进制：camerad 为随仓库分发的二进制，camerad-src 为源码编译产物（忽略）
++/openpilot/tools/webcam/camerad-src
+ *.clb
+ *.class
+ *.pyxbldc
+diff --git a/SConstruct b/SConstruct
+index 4692276..d5fe720 100644
+--- a/SConstruct
++++ b/SConstruct
+@@ -75,7 +75,7 @@ if not ffmpeg_shared:
+ allowed_system_libs = {
+   "EGL", "GLESv2", "GL",
+   "Qt5Charts", "Qt5Core", "Qt5Gui", "Qt5Widgets",
+-  "dl", "drm", "gbm",  "m", "pthread",
++  "dl", "drm", "gbm",  "m", "pthread", "turbojpeg",
+ }
+ 
+ def _resolve_lib(env, name):
+diff --git a/msgq_repo/msgq/impl_msgq.cc b/msgq_repo/msgq/impl_msgq.cc
+index 8243cee..a73417b 100644
+--- a/msgq_repo/msgq/impl_msgq.cc
++++ b/msgq_repo/msgq/impl_msgq.cc
+@@ -139,6 +139,10 @@ bool PubSocket::all_readers_updated() {
+   return msgq_all_readers_updated(q);
+ }
+ 
++bool PubSocket::has_subscribers() {
++  return q != nullptr && (*q->num_readers > 0);
++}
++
+ PubSocket::~PubSocket(){
+   if (q != NULL){
+     msgq_close_queue(q);
+diff --git a/msgq_repo/msgq/ipc.h b/msgq_repo/msgq/ipc.h
+index 62a13e4..8ce01a6 100644
+--- a/msgq_repo/msgq/ipc.h
++++ b/msgq_repo/msgq/ipc.h
+@@ -54,6 +54,7 @@ public:
+   int sendMessage(Message *message);
+   int send(char *data, size_t size);
+   bool all_readers_updated();
++  bool has_subscribers();
+   static PubSocket * create();
+   static PubSocket * create(Context * context, std::string endpoint, bool check_endpoint=true, size_t segment_size=0);
+   ~PubSocket();
+diff --git a/msgq_repo/msgq/visionipc/visionipc_server.cc b/msgq_repo/msgq/visionipc/visionipc_server.cc
+index 999e0b0..3b0b8ea 100644
+--- a/msgq_repo/msgq/visionipc/visionipc_server.cc
++++ b/msgq_repo/msgq/visionipc/visionipc_server.cc
+@@ -64,6 +64,11 @@ void VisionIpcServer::create_buffers_with_sizes(VisionStreamType type, size_t nu
+   sockets[type] = PubSocket::create(msg_ctx, get_endpoint_name(name, type), false);
+ }
+ 
++bool VisionIpcServer::has_subscribers(VisionStreamType type) {
++  auto it = sockets.find(type);
++  return it != sockets.end() && it->second != nullptr && it->second->has_subscribers();
++}
++
+ 
+ void VisionIpcServer::start_listener(){
+   listener_thread = std::thread(&VisionIpcServer::listener, this);
+diff --git a/msgq_repo/msgq/visionipc/visionipc_server.h b/msgq_repo/msgq/visionipc/visionipc_server.h
+index ddac145..ba92df7 100644
+--- a/msgq_repo/msgq/visionipc/visionipc_server.h
++++ b/msgq_repo/msgq/visionipc/visionipc_server.h
+@@ -36,5 +36,6 @@ class VisionIpcServer {
+   void create_buffers(VisionStreamType type, size_t num_buffers, size_t width, size_t height);
+   void create_buffers_with_sizes(VisionStreamType type, size_t num_buffers, size_t width, size_t height, size_t size, size_t stride, size_t uv_offset);
+   void send(VisionBuf * buf, VisionIpcBufExtra * extra, bool sync=true);
++  bool has_subscribers(VisionStreamType type);
+   void start_listener();
+ };
+diff --git a/openpilot/system/manager/process_config.py b/openpilot/system/manager/process_config.py
+index 1e0a562..344c785 100644
+--- a/openpilot/system/manager/process_config.py
++++ b/openpilot/system/manager/process_config.py
+@@ -127,9 +127,9 @@ procs = [
+   PythonProcess("logmessaged", "openpilot.system.logmessaged", always_run),
+ 
+   NativeProcess("camerad", "openpilot/system/camerad", ["./camerad"], driverview, enabled=not WEBCAM and not USBCAM),
+-  PythonProcess("webcamerad", "openpilot.tools.webcam.camerad", driverview, enabled=WEBCAM),
+-  # C++ 版 webcam camerad（带行车记录仪），USE_USBCAM=1 时启用
+-  NativeProcess("usbcamerad", "openpilot/tools/webcam", ["./camerad"], driverview, enabled=USBCAM),
++  PythonProcess("webcamerad", "openpilot.tools.webcam.camerad", driverview, enabled=WEBCAM and not USBCAM),
++  # C++ 版 webcam camerad：优先运行功能完整的 camerad 二进制；失败时回退源码编译的 camerad-src。
++  NativeProcess("usbcamerad", "openpilot/tools/webcam", ["bash", "./camerad_wrapper.sh"], driverview, enabled=USBCAM and not WEBCAM),
+   # USB 盲区摄像头采集 + YOLO 检测 + VisionIPC 推流（电子后视镜）
+   NativeProcess("cam_blindspot", "camera", ["./cam_blindspot"], always_run, enabled=PC),
+   PythonProcess("proclogd", "openpilot.system.proclogd", only_onroad, enabled=platform.system() != "Darwin"),
+@@ -143,7 +143,9 @@ procs = [
+   PythonProcess("dmonitoringmodeld", "openpilot.selfdrive.modeld.dmonitoringmodeld", enable_dm_model, enabled=(WEBCAM or not PC)),
+   PythonProcess("sensord", "openpilot.system.sensord.sensord", only_onroad, enabled=not PC),
+   # PC 上用 CH347 USB-I2C 转接板直读 LSM6DS3（加速度计 + 陀螺仪 + 温度）
+-  NativeProcess("sensord_ch347", "openpilot/system/sensord", ["./ch347t"], always_run, enabled=PC),
++  # 由 launch_pc.sh 选择：优先随仓库分发的 ./ch347t 二进制，回退 ch347t.cc 编译的 ./ch347t-src
++  NativeProcess("sensord_ch347", "openpilot/system/sensord",
++                [os.getenv("SENSORD_CH347_BIN", "./ch347t")], always_run, enabled=PC),
+   PythonProcess("ui", "openpilot.selfdrive.ui.ui", always_run, restart_if_crash=True),
+   PythonProcess("soundd", "openpilot.selfdrive.ui.soundd", driverview),
+   PythonProcess("locationd", "openpilot.selfdrive.locationd.locationd", only_onroad),
+diff --git a/tools/setup_dependencies.sh b/tools/setup_dependencies.sh
+index 93590ff..351f570 100755
+--- a/tools/setup_dependencies.sh
++++ b/tools/setup_dependencies.sh
+@@ -161,11 +161,40 @@ function install_python_deps() {
+   source .venv/bin/activate
+ }
+ 
++function install_standalone_tools() {
++  if ! is_ubuntu_pc; then
++    echo "[ ] standalone PC installers skipped (not Ubuntu PC)"
++    return 0
++  fi
++
++  local ch347="$ROOT/install_ch347.sh"
++  if [ -f "$ch347" ]; then
++    echo "[ ] checking CH347 driver..."
++    if [[ $(id -u) -eq 0 ]]; then
++      CH347_NONINTERACTIVE=1 bash "$ch347" || echo "[WARN] CH347 install failed, continuing"
++    else
++      sudo env CH347_NONINTERACTIVE=1 bash "$ch347" || echo "[WARN] CH347 install failed, continuing"
++    fi
++  fi
++
++  local icu="$ROOT/install_libicu66.sh"
++  if [ -f "$icu" ]; then
++    echo "[ ] checking libicu66..."
++    if [[ $(id -u) -eq 0 ]]; then
++      bash "$icu" || echo "[WARN] libicu66 install failed, continuing"
++    else
++      sudo bash "$icu" || echo "[WARN] libicu66 install failed, continuing"
++    fi
++  fi
++}
++
+ # --- Main ---
+ 
+ if [[ "$OSTYPE" == "linux-gnu"* ]]; then
+   install_linux_deps
+   echo "[ ] installed system dependencies t=$SECONDS"
++  install_standalone_tools
++  echo "[ ] checked standalone installers t=$SECONDS"
+ elif [[ "$OSTYPE" == "darwin"* ]]; then
+   if [[ $SHELL == "/bin/zsh" ]]; then
+     RC_FILE="$HOME/.zshrc"

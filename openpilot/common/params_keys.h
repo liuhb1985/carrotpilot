@@ -8,6 +8,9 @@
 inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"AccessToken", {CLEAR_ON_MANAGER_START | DONT_LOG, STRING}},
     {"AdbEnabled", {PERSISTENT, BOOL}},
+    {"DashcamCamera", {PERSISTENT, INT}},
+    {"DashcamEnabled", {PERSISTENT, BOOL, "0"}},
+    {"PCFullscreen", {PERSISTENT, BOOL}},
     {"AlwaysOnDM", {PERSISTENT, BOOL}},
     {"ApiCache_Device", {PERSISTENT, STRING}},
     {"ApiCache_FirehoseStats", {PERSISTENT, JSON}},
@@ -207,6 +210,17 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"ClusterNaviMapTheme", {PERSISTENT, INT, "1"}},
     {"ClusterNaviMapType", {PERSISTENT, INT, "0"}},
     {"ClusterNaviMapFps", {PERSISTENT, INT, "1"}},
+    // 车机主界面「手机导航投屏」悬浮小窗（AmapMap*）
+    {"AmapMapEnabled", {PERSISTENT, BOOL, "1"}},
+    {"AmapMapSize", {PERSISTENT, INT, "0"}},
+    {"AmapMapCorner", {PERSISTENT, INT, "1"}},
+    {"AmapMapOpacity", {PERSISTENT, INT, "100"}},
+    {"AmapMapBorder", {PERSISTENT, INT, "2"}},
+    {"AmapMapMargin", {PERSISTENT, INT, "18"}},
+    {"AmapMapBottomReserve", {PERSISTENT, INT, "-1"}},
+    {"AmapMapOffsetX", {PERSISTENT, INT, "0"}},
+    {"AmapMapOffsetY", {PERSISTENT, INT, "0"}},
+    {"AmapMapOffsetCorner", {PERSISTENT, INT, "-1"}},
     {"ClusterHudScreenMode", {PERSISTENT, INT, "0"}},
     {"ClusterHudPanelLayout", {PERSISTENT, INT, "0"}},
     {"ClusterHudCameraViewMode", {PERSISTENT, INT, "0"}},
@@ -340,6 +354,8 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"RadarLatFactor", {PERSISTENT, INT, "0"}},
     {"EnableCornerRadar", {PERSISTENT, INT, "0"}},
     {"ObdBleAddress", {PERSISTENT, STRING}},  // BLE ELM327 the user picked on the Carrot Web Bluetooth page; set = obdd runs onroad, empty = OBD off
+    {"HudRadarScale", {PERSISTENT, INT, "0"}},
+    {"HudRadarFilter", {PERSISTENT, INT, "0"}},
 
     {"EnableRadarTracksResult", {PERSISTENT | CLEAR_ON_MANAGER_START, INT}},
     {"CanParserResult", {CLEAR_ON_MANAGER_START | CLEAR_ON_OFFROAD_TRANSITION, STRING}},

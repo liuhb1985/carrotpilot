@@ -1,0 +1,182 @@
+From 62be18f7203f464b4225223ec01d8171232cb471 Mon Sep 17 00:00:00 2001
+From: liuhb1985 <liuhb1985@163.com>
+Date: Wed, 2 Dec 2026 23:52:24 +0800
+Subject: [PATCH 02/12] =?UTF-8?q?setup=20=E5=B9=82=E7=AD=89=E5=AE=89?=
+ =?UTF-8?q?=E8=A3=85=20CH347=20=E9=A9=B1=E5=8A=A8=E4=B8=8E=20libicu66?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+---
+ install_ch347.sh            | 30 ++++++++++++++++++
+ install_libicu66.sh         | 63 ++++++++++++++++++++++++++-----------
+ tools/setup_dependencies.sh | 29 +++++++++++++++++
+ 3 files changed, 103 insertions(+), 19 deletions(-)
+
+diff --git a/install_ch347.sh b/install_ch347.sh
+index 74bcb6e..590013b 100755
+--- a/install_ch347.sh
++++ b/install_ch347.sh
+@@ -329,12 +329,42 @@ detect_current() {
+     echo "$current"
+ }
+ 
++# setup 自动安装用：内核模块 + udev 规则存在即视为驱动已安装
++vendor_installed() {
++    [ -f "$MODULE_DIR/ch34x_pis.ko" ] || return 1
++    [ -f "/etc/udev/rules.d/99-ch347.rules" ] || return 1
++}
++
++libch347_installed() {
++    [ -f "/usr/local/lib/libch347.so" ] && return 0
++    ldconfig -p 2>/dev/null | grep -q 'libch347\.so' && return 0
++    return 1
++}
++
+ # ============================================================
+ # 主菜单
+ # ============================================================
+ 
+ CURRENT=$(detect_current)
+ 
++# setup 调用：CH347_NONINTERACTIVE=1 或 --auto，已装好则直接跳过
++if [[ "${CH347_NONINTERACTIVE:-}" == "1" || "${1:-}" == "--auto" ]]; then
++    if vendor_installed; then
++        echo "[auto] CH347 WCH 驱动已安装，跳过"
++        if ! libch347_installed; then
++            echo "[auto] 警告: libch347.so 未找到，CH347 用户态后端不可用（需手动提供）"
++        fi
++        exit 0
++    fi
++    if [[ "$CURRENT" == AYSTARIK* ]]; then
++        echo "[auto] 检测到 AYSTARIK 驱动已安装，保留现状，跳过"
++        exit 0
++    fi
++    echo "[auto] 未检测到完整 CH347 WCH 驱动，开始安装..."
++    install_vendor
++    exit 0
++fi
++
+ echo ""
+ echo "当前状态: ${CURRENT:-未安装}"
+ echo ""
+diff --git a/install_libicu66.sh b/install_libicu66.sh
+index 68a0cc3..6fd5bcc 100755
+--- a/install_libicu66.sh
++++ b/install_libicu66.sh
+@@ -1,26 +1,51 @@
+ #!/bin/bash
++# 幂等安装 libicu66（Ubuntu 24.04 等新版本软件源已不含该包）。
++# 已安装则直接跳过；未安装时临时启用 focal/focal-security 源安装，结束后清理。
+ 
+-# 步骤1: 更新包列表
+-echo "更新包列表..."
+-sudo apt-get update
++set -e
+ 
+-# 步骤2: 安装gedit (如果尚未安装)
+-echo "确保gedit已安装..."
+-sudo apt-get install -y gedit
++SUDO=""
++if [[ $(id -u) -ne 0 ]]; then
++  SUDO="sudo"
++fi
+ 
+-# 步骤3: 编辑sources.list文件，添加安全更新源
+-echo "请在打开的gedit窗口中手动添加以下行到第二行，然后保存并关闭："
+-echo "deb http://security.ubuntu.com/ubuntu focal-security main"
+-read -p "按任意键继续..."
+-sudo gedit /etc/apt/sources.list
++libicu66_installed() {
++  if dpkg-query -W -f='${Status}\n' libicu66 2>/dev/null | grep -q '^install ok installed$'; then
++    return 0
++  fi
++  if ldconfig -p 2>/dev/null | grep -Eq 'libicu(uc|i18n|data)[^ ]*\.so\.66'; then
++    return 0
++  fi
++  return 1
++}
+ 
+-# 步骤4: 再次更新包列表并安装libicu66
+-echo "再次更新包列表并安装libicu66..."
+-sudo apt-get update
+-sudo apt-get install libicu66
++if libicu66_installed; then
++  echo "[libicu66] 已安装，跳过"
++  exit 0
++fi
+ 
+-# 添加删除临时源的逻辑
+-echo "删除临时安全更新源..."
+-sudo sed -i '/deb http:\/\/security.ubuntu.com\/ubuntu focal-security main/d' /etc/apt/sources.list
++echo "[libicu66] 未安装，开始安装..."
+ 
+-echo "libicu66安装完成，临时源已清理！"
++CODENAME="$(. /etc/os-release 2>/dev/null && echo "${VERSION_CODENAME:-noble}")"
++TMP_LIST="/etc/apt/sources.list.d/zz-libicu66-temp.list"
++
++cleanup() {
++  $SUDO rm -f "$TMP_LIST"
++  $SUDO apt-get update >/dev/null 2>&1 || true
++}
++trap cleanup EXIT
++
++$SUDO tee "$TMP_LIST" > /dev/null <<EOF
++deb http://archive.ubuntu.com/ubuntu focal main
++deb http://security.ubuntu.com/ubuntu focal-security main
++EOF
++
++$SUDO apt-get -o APT::Default-Release="$CODENAME" update
++$SUDO apt-get -o APT::Default-Release="$CODENAME" install -y --no-install-recommends libicu66
++
++if ! libicu66_installed; then
++  echo "[libicu66] 安装后校验失败" >&2
++  exit 1
++fi
++
++echo "[libicu66] 安装完成，临时源已清理"
+diff --git a/tools/setup_dependencies.sh b/tools/setup_dependencies.sh
+index 93590ff..351f570 100755
+--- a/tools/setup_dependencies.sh
++++ b/tools/setup_dependencies.sh
+@@ -161,11 +161,40 @@ function install_python_deps() {
+   source .venv/bin/activate
+ }
+ 
++function install_standalone_tools() {
++  if ! is_ubuntu_pc; then
++    echo "[ ] standalone PC installers skipped (not Ubuntu PC)"
++    return 0
++  fi
++
++  local ch347="$ROOT/install_ch347.sh"
++  if [ -f "$ch347" ]; then
++    echo "[ ] checking CH347 driver..."
++    if [[ $(id -u) -eq 0 ]]; then
++      CH347_NONINTERACTIVE=1 bash "$ch347" || echo "[WARN] CH347 install failed, continuing"
++    else
++      sudo env CH347_NONINTERACTIVE=1 bash "$ch347" || echo "[WARN] CH347 install failed, continuing"
++    fi
++  fi
++
++  local icu="$ROOT/install_libicu66.sh"
++  if [ -f "$icu" ]; then
++    echo "[ ] checking libicu66..."
++    if [[ $(id -u) -eq 0 ]]; then
++      bash "$icu" || echo "[WARN] libicu66 install failed, continuing"
++    else
++      sudo bash "$icu" || echo "[WARN] libicu66 install failed, continuing"
++    fi
++  fi
++}
++
+ # --- Main ---
+ 
+ if [[ "$OSTYPE" == "linux-gnu"* ]]; then
+   install_linux_deps
+   echo "[ ] installed system dependencies t=$SECONDS"
++  install_standalone_tools
++  echo "[ ] checked standalone installers t=$SECONDS"
+ elif [[ "$OSTYPE" == "darwin"* ]]; then
+   if [[ $SHELL == "/bin/zsh" ]]; then
+     RC_FILE="$HOME/.zshrc"

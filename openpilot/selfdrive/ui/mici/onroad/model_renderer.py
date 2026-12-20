@@ -8,7 +8,7 @@ from openpilot.common.params import Params
 from openpilot.common.filter_simple import FirstOrderFilter
 from openpilot.selfdrive.locationd.calibrationd import HEIGHT_INIT
 from openpilot.selfdrive.ui.ui_state import ui_state, UIStatus
-from openpilot.selfdrive.ui.vision_status import blindspot_source_packet, blindspot_sources
+from openpilot.selfdrive.ui.vision_status import blindspot_source_kinds, blindspot_source_packet
 from openpilot.selfdrive.ui.road_markings import lane_dash_segments, project_blindspot_barrier, blindspot_barrier_quads
 from openpilot.selfdrive.ui.mici.onroad import blend_colors
 from openpilot.system.ui.lib.application import gui_app, FontWeight
@@ -477,9 +477,10 @@ class ModelRenderer(Widget):
       ("right", car_state.rightBlindspot, 1.7),
     ):
       if active:
-        oem, vision = blindspot_sources(car_state, side, source_packet)
-        color = rl.Color(255, 128, 128, 190) if oem and vision else \
-                rl.Color(64, 156, 255, 165) if vision else rl.Color(255, 215, 0, 150)
+        oem, vision, camera = blindspot_source_kinds(car_state, side, source_packet)
+        color = rl.Color(255, 128, 128, 190) if oem and (vision or camera) else \
+                rl.Color(64, 156, 255, 165) if vision else \
+                rl.Color(128, 64, 255, 180) if camera else rl.Color(255, 215, 0, 150)
         polygon = project_blindspot_barrier(self._path.raw_points[:max_idx + 1], shift, self._car_space_transform, self._clip_region)
         for quad in blindspot_barrier_quads(polygon):
           draw_polygon(self._rect, quad, color)
