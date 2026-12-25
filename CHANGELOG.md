@@ -2,6 +2,110 @@
 
 공개 브랜치 [`carrot-wip`](https://github.com/ajouatom/openpilot/commits/carrot-wip/)에서 사용자가 체감할 만한 변경을 최신순으로 정리합니다. 날짜는 한국 시간 기준입니다.
 
+## 2026년 12월 23일
+
+### Jetson Parallax V4.2.14
+
+일반 Springbock과 NOO v8의 Parallax를 업데이트했습니다. 최근 주행과 운전자 개입 사례를 추가로 학습해 조향과 가감속 예측이 달라질 수 있습니다. 당근에서는 Parallax가 지도 없이 작동하며 NOO v8의 경로 입력은 유지됩니다. 갑작스러운 차로 변경과 회전, 잘못된 차로에서의 진출 시도, 고속도로 차로 이탈과 보행자 앞에서 정지하지 못하는 문제에 주의하세요. 주차 후 시동을 끄고 콤마와 Jetson을 함께 업데이트하세요. [모델 변경과 주의 사항](docs/user/ko/cruise-gap.md#carrot-cruise)
+
+### Jetson Parallax V4.2.13
+
+일반 Springbock과 NOO v8의 Parallax를 업데이트했습니다. 당근에서는 Parallax가 지도 없이 작동하며 NOO v8의 경로 입력은 유지됩니다. 갑작스러운 차로 변경과 회전, 잘못된 차로에서의 진출 시도, 고속도로 차로 이탈과 보행자 앞에서 정지하지 못하는 문제에 주의하세요. 주차 후 시동을 끄고 콤마와 Jetson을 함께 업데이트하세요. [모델 변경과 주의 사항](docs/user/ko/cruise-gap.md#carrot-cruise)
+
+### Jetson Parallax V4.2.12
+
+일반 Springbock과 NOO v8에서 진행 방향과 운전자 개입 정보를 보정해 학습한 모델을 사용합니다. 조향과 가감속 예측이 달라질 수 있습니다. 방향지시등·후진 요청 알림은 추가되지 않습니다. 고속도로 차로 이탈과 보행자 앞에서 정지하지 못하는 문제에 주의하세요. 주차 후 시동을 끄고 콤마와 Jetson을 함께 업데이트하세요. [모델 변경과 주의 사항](docs/user/ko/cruise-gap.md#carrot-cruise)
+
+### Jetson Parallax V4.2.11
+
+일반 Springbock과 NOO v8에 최근 주행과 운전자 개입 사례를 추가로 학습한 모델을 적용했습니다. 조향과 가감속 예측이 달라질 수 있습니다. 고속도로 차로 이탈과 보행자 앞에서 정지하지 못하는 문제에 주의하세요. 주차 후 시동을 끄고 콤마와 Jetson을 함께 업데이트하세요. [모델 변경과 주의 사항](docs/user/ko/cruise-gap.md#carrot-cruise)
+
+### Jetson Parallax V4.2.10
+
+일반 Springbock과 NOO v8의 주행 모델을 업데이트했습니다. 수동 운전과 운전자 개입 사례로 개인화 학습 데이터를 다시 구성해 조향과 가감속 예측이 달라질 수 있습니다. 고속도로 차로 이탈과 보행자 앞에서 정지하지 못하는 문제에 주의하세요. 주차 후 시동을 끄고 콤마와 Jetson을 함께 업데이트하세요. 선택형 조향 연구는 V4.2.7을 유지합니다. [모델 변경과 주의 사항](docs/user/ko/cruise-gap.md#carrot-cruise)
+
+## 2026년 12월 22일
+
+### Jetson Parallax V4.2.9
+
+일반 Springbock과 NOO v8의 주행 모델을 업데이트했습니다. V4.2.7 데이터를 사용하며 개인화 학습 때 각 묶음의 3분의 1을 운전자 개입 사례로 고정했습니다. 조향과 가감속 예측이 달라질 수 있습니다. 고속도로 차로 이탈과 보행자 앞에서 정지하지 못하는 문제에 주의하세요. 주차 후 시동을 끄고 콤마와 Jetson을 함께 업데이트하세요. 선택형 조향 연구는 V4.2.7을 유지합니다. [모델 변경과 주의 사항](docs/user/ko/cruise-gap.md#carrot-cruise)
+
+### Jetson Parallax V4.2.8
+
+일반 Springbock과 NOO v8의 주행 모델에 고속도로 운전자 개입 사례 75건을 추가로 학습한 버전을 적용했습니다. 조향과 가감속 예측이 달라질 수 있습니다. 고속도로 차로 이탈과 보행자 앞에서 정지하지 못하는 문제에 계속 주의하세요. 주차 후 시동을 끄고 콤마와 Jetson을 함께 업데이트하세요. 조향 연구 참여 설정은 유지되며 연구용 모델은 V4.2.7입니다. [모델 변경과 주의 사항](docs/user/ko/cruise-gap.md#carrot-cruise)
+
+### 조향 연구 참여 옵션 추가
+
+콤마4와 Jetson Springbock NOO v8에서 수동 조향과 모델 예측을 비교할 수 있습니다. 기본값은 꺼짐이며 연구 결과는 차량 제어에 쓰이지 않습니다. 참여자가 직접 저장한 요약만 선택적으로 공유할 수 있습니다. [참여 방법과 수집 항목](openpilot/selfdrive/modeld/STEERING_RESEARCH.md)
+
+### Jetson Parallax V4.2.6 복귀와 콤마4 방향지시등 표시
+
+[공식 변경](https://github.com/commaai/openpilot/commit/4d765456de0b40ce88dd58524ccafd820aea5fa9)에 맞춰 일반 Springbock과 NOO v8 모두 V4.2.7에서 V4.2.6으로 돌아왔습니다. V4.2.7을 설치했다면 주차 후 시동을 끄고 콤마와 Jetson을 함께 업데이트하세요. 설정은 유지됩니다. 고속도로에서 차로를 벗어나거나 보행자 앞에서 멈추지 않을 수 있습니다.
+
+콤마4에서는 Parallax가 조향할 때 한쪽 방향지시등을 켜면 **Blinker seen**과 방향 아이콘이 표시됩니다. 기존 경고와 차로 변경 안내가 우선합니다. [모델 변경과 주의 사항](docs/user/ko/cruise-gap.md#carrot-cruise)
+
+### 정체 구간 추종과 크루즈 복귀
+
+안전 모드에서도 설정한 추종응답성을 유지합니다. 차간 1단계와 응답성 5에서 서행 중 여유가 있을 때만 추종 목표를 조금 줄입니다.
+
+openpilot이 가감속을 제어하고 레이더가 감속 중인 앞차를 계속 확인하면 크루즈 복귀 직후 가속을 줄이는 실험적 보정을 적용합니다. 저속에서는 오토크루즈 1과 크루즈ON거리를 함께 사용하면 자동 복귀가 빨라질 수 있습니다. 초기 설정은 그대로입니다. [적용 조건과 제한](docs/user/ko/cruise-gap.md#stop-resume)
+
+### Jetson Parallax V4.2.5
+
+일반 Springbock과 NOO v8에 주행 데이터 82분을 추가해 재학습한 모델을 적용했습니다. 조향과 가감속 예측이 달라질 수 있습니다. 고속도로에서 차로를 벗어나거나 보행자 앞에서 멈추지 않을 수 있습니다. 주차 후 시동을 끄고 콤마와 Jetson을 함께 업데이트하세요. [모델 변경과 주의 사항](docs/user/ko/cruise-gap.md#carrot-cruise)
+
+## 2026년 12월 21일
+
+### 콤마3·3X 신호등 영상 분석 및 표시 복구
+
+1928×1208 전방 카메라에서 신호등 추적이 중단되던 오류를 수정했습니다. 업데이트 후 재부팅하고 [신호보조 모드](docs/user/ko/speed-deceleration.md#traffic-light)를 1 또는 2로 설정하면 신호색을 표시합니다. 이 카메라에서는 영상 분석 결과를 출발 제한이나 감속에 사용하지 않습니다.
+
+### Jetson NOO v8 사용 중 모델 중단 수정
+
+Springbock NOO v8에서 [Parallax](docs/user/ko/cruise-gap.md) 조향 상태가 바뀔 때 `modeld`가 종료돼 통신과 위치 추정 경고가 이어질 수 있던 오류를 수정했습니다. 정차 후 콤마를 업데이트하고 재부팅하세요. 기존 설정과 Jetson 모델은 그대로 유지됩니다.
+
+### 차로 변경과 회전 직후 조향
+
+[당근크루즈](docs/user/ko/cruise-gap.md) 모드 2·3에서 차로 변경 중이거나 운전자 조향이 감지되면 기본 조향을 사용합니다. 회전 직후 다시 같은 쪽으로 꺾으려는 요청을 제한하고 고속 직선의 작은 조향 변화를 부드럽게 처리합니다. [ATC](docs/user/ko/lane-change.md)는 회전 지점 40m 이내에서 대기 중인 자동 차로 변경보다 회전 판단을 우선합니다. 콤마 재부팅 후 적용되며 기존 설정은 유지합니다. Parallax는 실험 기능입니다.
+
+### Jetson Parallax V4.2.2
+
+[고속 차로 중앙 보정 설정](docs/user/ko/cruise-gap.md)을 크루즈 → 당근 크루즈에 추가했습니다. 기본은 켜짐이며 끄면 차로 중앙 보정만 서서히 사라집니다.
+
+일반 Springbock과 NOO v8 모두 장거리 고속도로 주행 중 운전자 개입 사례를 추가해 개인화 단계만 다시 학습한 모델을 사용합니다. 조향과 가감속 예측이 달라질 수 있습니다. 고속도로에서 차로를 벗어나거나 보행자 앞에서 멈추지 않을 수 있습니다. 주차 후 시동을 끄고 콤마와 Jetson을 함께 업데이트하세요. [모델 변경과 주의 사항](docs/user/ko/cruise-gap.md)
+
+### Jetson Parallax V4.2.1
+
+일반 Springbock과 NOO v8에 운전자 개입 사례를 추가 학습한 모델을 적용했습니다. 조향과 가감속 예측이 달라질 수 있습니다. 고속도로에서 차로를 벗어나거나 보행자 앞에서 정지하지 않을 수 있습니다. 주차 후 시동을 끄고 콤마와 Jetson을 함께 업데이트하세요. [모델 변경과 주의 사항](docs/user/ko/cruise-gap.md)
+
+### CarrotAssist에서 모델 변경 창을 닫을 때 앱이 종료되던 문제 수정
+
+안드로이드에서 뒤로가기 버튼이나 가장자리 제스처를 쓰면 모델 변경, 블루투스, OBD 진단, 설정 변경 이력, 블랙박스 다운로드 창만 닫힙니다. 차량 선택에서 차종 목록을 보고 있다면 제조사 목록으로 돌아갑니다. 앱 상단의 기기 이름을 눌러 CarrotAssist를 0.2.14로 업데이트하세요. 차량 업데이트는 필요 없습니다. [앱 안내](tools/carrot_android/README.md)
+
+### Jetson NOO v8 처리 시간 단축
+
+콤마의 영상 복사와 USB 전송 처리를 줄이고, Jetson이 기본 모델을 실행하는 동안 NOO v8의 지도 입력을 준비합니다. 모델 가중치와 제어 조건은 그대로입니다. 주차 후 콤마와 Jetson을 함께 업데이트하세요. [사용 조건과 주의사항](docs/user/ko/cruise-gap.md)
+
+### Jetson Parallax V4.2.0과 고속 차로 중앙 보정
+
+일반 Springbock과 NOO v8이 전방과 측면의 영상 특징을 함께 읽습니다. Parallax 조향 중 72km/h를 넘으면 차선에 따라 최대 0.3m/s² 범위에서 차로 중앙으로 보정합니다. 고속도로에서 차로를 벗어나거나 보행자 앞에서 정지하지 않을 수 있습니다. 주차 후 시동을 끄고 콤마와 Jetson을 함께 업데이트하세요. [적용 조건과 주의사항](docs/user/ko/cruise-gap.md)
+
+### Jetson Parallax 입력 처리 최적화
+
+[Parallax](docs/user/ko/cruise-gap.md)를 사용하는 콤마에서 측면 영상 처리 비용을 줄이고, 마이크 입력이 준비되는 동안 소리 특징을 나눠 계산합니다. 일반 Springbock과 NOO v8 모두 첫 프레임 전에 측면 영상 처리 모듈을 미리 불러옵니다. NOO v8에서는 같은 카메라 버퍼를 다시 사용할 때 입력 형식 검사도 줄였습니다. 기존 오디오 입력과 모델 설정은 유지됩니다. 콤마 업데이트 후 재시작하면 적용되며 Jetson 실행부는 그대로 사용합니다.
+
+### Jetson Parallax V4.1.3 철회
+
+[공식 브랜치](https://github.com/commaai/openpilot/commit/b5a30116eb9f16a2bba5f0a3b89505f2e3b8ac24)에서 Model Y의 정차 전 제동 지연과 조향 성능 저하를 보고해 일반 Springbock과 NOO v8 모두 V4.1.2로 복귀했습니다. V4.1.3의 경적 예측 표시는 중단되며 저장한 설정은 유지됩니다. 두 버전은 호환되지 않습니다. 주차 후 시동을 끄고 콤마와 Jetson을 함께 업데이트하세요. [모델 주의 사항](docs/user/ko/cruise-gap.md)을 확인하세요.
+
+### Jetson Parallax V4.1.2
+
+일반 Springbock과 NOO v8에 [Parallax V4.1.2](docs/user/ko/cruise-gap.md)를 적용했습니다. 운전자 개입 사례를 추가하고 학습 자료의 측면 영상 밝기와 방향지시등 입력을 보정했습니다. 교차 차량이 오면 오래 기다리거나 출발할 때 과하게 조향할 수 있습니다. [모델 변경 창](docs/user/ko/carrot-web.md)에서 주의 사항을 확인하세요. 기존 설정은 유지됩니다. 주차 후 콤마와 Jetson을 함께 업데이트하고 재시작하세요.
+
+### Jetson Parallax V4.1.1
+
+일반 Springbock과 NOO v8에 최근 운전자 개입 사례를 추가로 학습한 [Parallax V4.1.1](docs/user/ko/cruise-gap.md)을 적용했습니다. 당근웹 [모델 변경 창](docs/user/ko/carrot-web.md)에서 주의 사항을 확인하고 이전 버전과의 비교를 펼쳐 볼 수 있습니다. 출발할 때 핸들이 과하게 돌아가거나 회전 후 늦게 풀릴 수 있습니다. V4.1.0과 혼용할 수 없으므로 주차 후 콤마와 Jetson을 함께 업데이트하고 재시작하세요.
+
 ## 2026년 12월 20일
 
 ### Jetson Parallax V4.1.0

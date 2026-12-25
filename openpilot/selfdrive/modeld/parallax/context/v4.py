@@ -22,8 +22,8 @@ from ..heads import v4 as v4_module
 CTX_KEYS = ("center", "scale", "diffmean", "diffstd", "grid_mean", "grid_std", "mean", "std", "proj", "mass_mean", "mass_std")
 
 
-def v4_statistics():
-  w = v4_module.weights()
+def v4_statistics(parameters=None):
+  w = v4_module.weights() if parameters is None else parameters
   return {k: np.asarray(w["ctx."+k], dtype=np.float64) for k in CTX_KEYS}
 
 
@@ -43,9 +43,11 @@ class V4Context(runtime.Context):
   # the V4 head reads no output of the current frame's Big run, so modeld can run it during the Big wait (begin / finish)
   EARLY = True
 
-  def __init__(self, max_bridge=0):
-    self.v4 = v4_statistics()
-    w = v4_module.weights()
+  def __init__(self, max_bridge=0, *, parameters=None):
+    w = v4_module.weights() if parameters is None else parameters
+    self.v4 = v4_statistics(w)
+    # the grid normalisation in float32 (the head reads it as float32): 3x faster than in float64, a difference of at most 1 ulp
+    self.grid_norm = (self.v4["grid_mean"].astype(np.float32), self.v4["grid_std"].astype(np.float32))
     self.past_count = int(w["ctx.past_count"][0]) if "ctx.past_count" in w else 0
     self.past_stride = int(w["ctx.past_stride"][0]) if "ctx.past_stride" in w else 1
     self.past_table = v4_module.PastTable(w) if self.past_count else None
@@ -125,22 +127,24 @@ class V4Context(runtime.Context):
   def _lamp_columns(self):
     """the lamp-history columns at the newest frame: the 80 blinker columns (training: v4lamphist.py), then with lamp_width 160 the
     80 blind-spot columns in the same layout (training: timing_grid sidehist.py)"""
-    out = self._signal_columns(0)
-    return np.concatenate((out, self._signal_columns(1))) if self.lamp_width == 160 else out
-
-  def _signal_columns(self, signal):
-    """the 80 history columns of one signal pair (0 = blinkers, 1 = blind spots) at the newest frame"""
     end = self.lamp_pos + self.lamp_size + 1
     rows = self.lamp_buf[end - self.lamp_count:end]
-    frames, t, m = rows[:, 0], rows[:, 1], rows[:, 2]
+    now = len(rows) - 1
+    # the row indices are the same for both signal pairs: find them once
+    # the lamps at frames 4k back (k = 0..31), then 160 and 400 frames back (index = the first held frame at or after each)
+    j_frames = np.clip(np.searchsorted(rows[:, 0], rows[now, 0] - LAMP_FRAMES_BACK), 0, now)
+    j_metres = np.clip(np.searchsorted(rows[:, 2], rows[now, 2] - LAMP_METRES_BACK), 0, now)   # 15, 40 and 80 m back (held rows only, as training)
+    out = self._signal_columns(0, rows, j_frames, j_metres)
+    return np.concatenate((out, self._signal_columns(1, rows, j_frames, j_metres))) if self.lamp_width == 160 else out
+
+  def _signal_columns(self, signal, rows, j_frames, j_metres):
+    """the 80 history columns of one signal pair (0 = blinkers, 1 = blind spots) at the newest frame"""
+    t, m = rows[:, 1], rows[:, 2]
     out = np.zeros(80, np.float32)
     now = len(rows) - 1
-    # the lamps at frames 4k back (k = 0..31), then 160 and 400 frames back (index = the first held frame at or after each)
-    j = np.clip(np.searchsorted(frames, frames[now] - LAMP_FRAMES_BACK), 0, now)
     cols = slice(3 + 2 * signal, 5 + 2 * signal)
-    out[:68] = rows[j, cols].ravel()
-    j = np.clip(np.searchsorted(m, m[now] - LAMP_METRES_BACK), 0, now)   # 15, 40 and 80 m back (held rows only, as training)
-    out[68:74] = rows[j, cols].ravel()
+    out[:68] = rows[j_frames, cols].ravel()
+    out[68:74] = rows[j_metres, cols].ravel()
     for side in range(2):
       last_t, last_m, _, dur = self.lamp_state[2 * signal + side]
       out[74 + 3 * side] = np.log1p(min(t[now] - last_t, LAMP_CAP_S))
@@ -167,7 +171,7 @@ class V4Context(runtime.Context):
     lamps = np.column_stack((raw[:, 0] < 0, raw[:, 0] > 0, raw[:, 2] / 3., raw[:, 3] / 5., np.full(4, float(self.rhd)))).astype(np.float32)
     self.lamp_inputs = self._lamp_columns() if self.lamp_hist else None
     self.source_frame, self.source_timestamp_ns, grid, summary, (idx, mask, delta) = self.source()
-    visual = (grid - s["grid_mean"]) / s["grid_std"]
+    visual = (np.asarray(grid, np.float32) - self.grid_norm[0]) / self.grid_norm[1]
     self.past_inputs = self._past() if self.past_count else None   # counted back from source(): a held-over source moves it too
     older, available = self.history.context()
     cells = runtime.cells_from_slots([self.frames[int(j)] for j in idx], delta)

@@ -871,6 +871,7 @@ struct ControlsState @0x97ff69c53601abf1 {
   forceDecel @51 :Bool;
 
   activeLaneLine @67 : Bool;
+  parallaxSteeringActive @68 :Bool; # lateral selection only, independent of longitudinal trim
 
   lateralControlState :union {
     pidState @53 :LateralPIDState;
@@ -1063,6 +1064,32 @@ struct ModelDataV2 {
   # the Parallax head's lane lines, road edges and leads (trained on the driving model's), for the UI only: no other process reads them
   parallaxScene @28 :ParallaxScene;
 
+  # Retain the V4.1.3 schema for recorded logs. V4.1.2 does not publish these predictions.
+  modelRequests @29 :ModelRequests;
+  nooReadout @30 :NooReadout;
+
+  # Curvature in 1/m at the on-device NOO readout boundary. The Jetson
+  # turn/curb merge has already run. These are not unmodified stock outputs.
+  struct NooReadout {
+    present @0 :Bool;
+    baseBefore @1 :Float32;
+    baseAfter @2 :Float32;
+    baseActive @3 :Bool;
+    parallaxBefore @4 :Float32;
+    parallaxAfter @5 :Float32; # before highway lane assist
+    parallaxActive @6 :Bool; # readout applied, not controls acceptance
+  }
+
+  struct ModelRequests {
+    t @0 :List(Float32);  # horizons, seconds from the frame
+    # probability that the driver has it on at each horizon in t
+    leftBlinkerProbs @1 :List(Float32);
+    rightBlinkerProbs @2 :List(Float32);
+    reverseProbs @3 :List(Float32);
+    # probability that the driver presses the horn between now and each horizon in t (0 = pressed now); for the UI only, no alert
+    hornProbs @4 :List(Float32);
+  }
+
   struct ParallaxScene {
     x @0 :List(Float32);  # metres ahead of each point
     # 4 lines (far left, left, right, far right) x len(x) points, flattened by line: y right (m) and its std
@@ -1198,6 +1225,8 @@ struct ModelDataV2 {
     parallaxCurvature @6 :Float32;
     parallaxShouldStop @7 :Bool;
     parallaxSection @8 :UInt8; # echo the selected mode 3 section to reject late replies
+    headCurvature @9 :Float32; # Parallax steering candidate before highway lane centering
+    laneAssistOn @10 :Bool; # driver preference, independent of eligibility or fade
   }
 
   deprecated :group {

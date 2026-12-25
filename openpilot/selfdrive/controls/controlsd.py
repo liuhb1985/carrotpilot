@@ -24,8 +24,10 @@ from openpilot.selfdrive.controls.lib.latcontrol import LatControl, MIN_LATERAL_
 from openpilot.selfdrive.controls.lib.latcontrol_pid import LatControlPID
 from openpilot.selfdrive.controls.lib.latcontrol_angle import LatControlAngle, STEER_ANGLE_SATURATION_THRESHOLD
 from openpilot.selfdrive.controls.lib.latcontrol_torque import LatControlTorque
+from openpilot.selfdrive.carrot.lead_entry import CRAWL_LIMIT, LeadEntryPreview, fresh as entry_fresh, preview_vehicle
 from openpilot.selfdrive.controls.lib.longcontrol import LongControl
-from openpilot.selfdrive.controls.lib.carrot_cruise import candidate as carrot_cruise_candidate, decel_only, uses_steering
+from openpilot.selfdrive.controls.lib.carrot_cruise import candidate as carrot_cruise_candidate, decel_only
+from openpilot.selfdrive.controls.lib.parallax_steering import ParallaxSteering
 from openpilot.selfdrive.controls.lib.steer_ratio import resolve_vehicle_model_steer_ratio
 from openpilot.selfdrive.controls.lib.lateral_readiness import LateralStartupGate, lateral_vehicle_parameters
 
@@ -76,6 +78,7 @@ class Controls:
     self.steer_limited_by_safety = False
     self.curvature = 0.0
     self.desired_curvature = 0.0
+    self.px_steering = ParallaxSteering()
     self.lateral_startup = LateralStartupGate()
     self.lateral_started = False
 
@@ -98,6 +101,7 @@ class Controls:
     }
 
     self.LoC = LongControl(self.CP)
+    self.lead_entry = LeadEntryPreview(controller=True) if preview_vehicle(self.CP) else None
     self.VM = VehicleModel(self.CP)
     self.LaC: LatControl
     if self.CP.steerControlType == car.CarParams.SteerControlType.angle:
@@ -185,8 +189,22 @@ class Controls:
     # accel PID loop
     pid_accel_limits = self.CI.get_pid_accel_limits(self.CP, CS.vEgo, CS.vCruise * CV.KPH_TO_MS)
     t_since_plan = (self.sm.frame - self.sm.recv_frame['longitudinalPlan']) * DT_CTRL
-    parallax = carrot_cruise_candidate(self.sm, CS, CC.longActive, time.monotonic(), self.params)
-    accel, aTarget, jerk = self.LoC.update(CC.longActive, CS, long_plan, pid_accel_limits, t_since_plan, self.sm['radarState'], parallax)
+    now = time.monotonic()
+    parallax = carrot_cruise_candidate(self.sm, CS, CC.longActive, now, self.params)
+    use_px_steering = self.px_steering.select(now, CS, model_v2.meta, parallax, CC.latActive)
+    entry = None
+    if self.lead_entry is not None:
+      # A moving pedal override can supply measurements, never a command.
+      moving = CS.vEgo >= CRAWL_LIMIT
+      allowed = ((moving or (CC.latActive and not self.CP.pcmCruise))
+                 and (not CC.enabled or CC.longActive or (moving and (CS.gasPressed or self.LoC.recent_gas_time > .90)))
+                 and parallax is None and not CS.cruiseCancelState
+                 and CS.activateCruise >= 0 and entry_fresh(self.sm, 'carState', now))
+      preview = self.lead_entry.update(self.sm, CS, now, allowed, CC.longActive)
+      if CC.longActive:
+        entry = preview
+    accel, aTarget, jerk = self.LoC.update(CC.longActive, CS, long_plan, pid_accel_limits, t_since_plan,
+                                         self.sm['radarState'], parallax, entry_accel=entry)
     actuators.parallaxActive = self.LoC.parallax_trim > 0. if decel_only(parallax) else parallax is not None
     actuators.longControlState = self.LoC.long_control_state
     actuators.accel = float(accel)
@@ -209,8 +227,8 @@ class Controls:
 
     if not CC.latActive:
       new_desired_curvature = self.curvature
-    elif uses_steering(parallax):
-      new_desired_curvature = parallax.parallaxCurvature
+    elif use_px_steering:
+      new_desired_curvature = self.px_steering.target(CS, model_v2.meta, parallax.parallaxCurvature, self.desired_curvature, DT_CTRL)
     elif self.is_vw_meb:
       # VW MEB(ID.4/ID.5): 기본은 레인리스(raw 모델곡률 = infiniteCable2 동일).
       # carrot 횡플래너가 레인모드 활성(lat_plan.useLaneLines, UseLaneLineSpeed>0 & 차선감지)일 때만
@@ -485,6 +503,7 @@ class Controls:
       cs.lateralControlState.torqueState = lac_log
 
     cs.activeLaneLine = self.lanefull_mode_enabled
+    cs.parallaxSteeringActive = self.px_steering.active
     self.pm.send('controlsState', dat)
 
     # carControl

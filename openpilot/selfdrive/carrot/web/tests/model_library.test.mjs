@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { readFileSync } from 'node:fs';
 import { renderLibrary } from '../src/features/tools/model_library.js';
 class Element {
   constructor(tag) { this.tag = tag; this.children = []; this.dataset = {}; this.events = {}; }
@@ -171,5 +172,29 @@ test('warn before switching to v8, restore on cancel and mark the saved model', 
   assert.deepEqual(calls, [{ action: 'select', model: model.id }]);
   assert.match(root.querySelector('strong').textContent, /⚠ Caution/);
   assert.ok(editor.children.some(e => e.textContent?.includes('Experimental Jetson')));
-  assert.ok(editor.children.some(e => e.textContent?.includes('V4.1.0 · b5764aa25dec')));
+  assertModelCard(editor);
+});
+
+function assertModelCard(editor) {
+  const metadata = JSON.parse(readFileSync(new URL('../../../modeld/parallax/heads/model_card.json', import.meta.url), 'utf8'));
+  const card = editor.querySelector('details');
+  assert.ok(card.querySelector('summary').textContent.includes(metadata.name + ' · ' + metadata.id));
+  assert.deepEqual(metadata.sections.map(section => section.title), ['watch for']);
+  assert.deepEqual(metadata.sections[0].items, ['May change lanes or turn by itself', 'Takes the exit from a wrong lane', 'Highway lane wander', 'Still does not stop for walkers']);
+  assert.match(card.querySelector('summary').textContent, /Training changes/);
+  assert.equal(card.children.length, 2);
+  assert.match(card.children[1].textContent, /additional recent drives and driver takeovers/);
+  assert.match(card.children[1].textContent, /Parallax without a map/);
+  assert.ok(editor.children.some(e => e.textContent?.includes('wrong lane')));
+  assert.ok(editor.children.some(e => e.textContent?.includes('pedestrians')));
+}
+
+test('show the card for standard Springbock only inside the model editor and clear it after switching', () => {
+  const { root, editor } = setupDocument();
+  const models = [...data.models, { id: 'springbock', name: 'Springbock', noo: false }];
+  renderLibrary({ ...data, models, selected: 'springbock' });
+  assertModelCard(editor);
+  assert.equal(root.querySelector('details'), undefined);
+  renderLibrary({ ...data, models });
+  assert.equal(editor.querySelector('details'), undefined);
 });
