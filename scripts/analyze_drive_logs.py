@@ -272,7 +272,8 @@ class Analyzer:
             self.add("critical", "IMU_POSE_ABNORMAL",
                      f"livePose roll={roll:.1f}° pitch={pitch:.1f}°，疑似 IMU 安装方向错误或标定失效",
                      t=t)
-        # 车辆近似水平时，设备 z 轴（朝下）应承受主要重力
+        # SensorEventData 为传感器坐标系：locationd 会做 [-v[2], -v[1], -v[0]]
+        # 的轴变换，因此水平静止时重力落在原始 v[0] (+X, ~+9.81)，而非 v[2]。
         acc = r.get("accelerometer", {}) or {}
         if acc.get("which") == "acceleration":
           avec = vec(acc.get("v"))
@@ -280,7 +281,7 @@ class Analyzer:
             norm = math.sqrt(sum(x * x for x in avec))
             if not (8.5 <= norm <= 11.0):
               self.acc_norm_bad += 1
-            if roll < 15 and pitch < 15 and avec[2] < 5.0:
+            if roll < 15 and pitch < 15 and avec[0] < 5.0:
               self.gravity_bad += 1
       cam_rot = vec(dv(r.get("cameraOdometry"), "rot"))
       if ang_vel and cam_rot:

@@ -387,13 +387,20 @@ void camera_runner(VisionIpcServer& vipc_server,
   RateKeeper rk("roadCameraState", fps);
   uint32_t frame_id = 1;
   while (true) {
+    // Binary camera_runner takes the max SOF across all cameras as one shared
+    // timestamp for the iteration, so road/wide share frame_id + SOF/EOF.
+    unsigned long shared_ts = 0;
+    for (const BinCameraConfig& cfg : *configs) {
+      if (cfg.usb_camera != nullptr) {
+        shared_ts = std::max(shared_ts, cfg.usb_camera->get_latest_sof());
+      }
+    }
     for (const BinCameraConfig& cfg : *configs) {
       if (cfg.usb_camera == nullptr) continue;
       if (!vipc_server.has_subscribers(cfg.stream_type)) continue;
       cfg.usb_camera->send_yuv(frame_id, vipc_server, pm,
                                cfg.msg_name.c_str(), cfg.stream_type,
-                               nullptr, DashcamOverlayInfo{},
-                               cfg.usb_camera->get_latest_sof());
+                               nullptr, DashcamOverlayInfo{}, shared_ts);
     }
     ++frame_id;
     rk.keepTime();

@@ -128,6 +128,7 @@ private:
   void adjust_exposure(int fd, int min, int max);
 
   // Consume the oldest captured frame (yuv + mjpeg + sof + eof as one unit).
+  // Returns false when no new capture has landed; never republishes stale timestamps.
   bool consume_frame(FrameSlot& out);
 
 public:
@@ -162,10 +163,12 @@ public:
 
   bool read_frame(std::vector<void*>& buffers, std::vector<size_t>& buffer_sizes, void*& out_data, size_t& out_size);
 
-  // Existing source-path entry point.
+  // Existing source-path entry point. `timestamp` mirrors the shipped binary's
+  // CameraUSB::send_yuv 8th argument: a shared SOF/EOF across all cameras in
+  // the same runner iteration, keeping road/wide paired with zero skew.
   void send_yuv(uint32_t frame_id, VisionIpcServer &vipc_server, PubMaster &pm,
                 DashcamRecorder *dashcam, const DashcamOverlayInfo &overlay,
-                bool use_wide_cam);
+                bool use_wide_cam, uint64_t timestamp = 0);
 
 private:
   const char* m_device;            // device . /dev/video0
@@ -195,7 +198,6 @@ private:
 
   // Atomic capture slots (binary: CameraUSB::m_slots/producer/consumer).
   std::vector<FrameSlot> m_slots;
-  FrameSlot m_last_frame;
   size_t m_producer_idx = 0;
   size_t m_consumer_idx = 0;
 

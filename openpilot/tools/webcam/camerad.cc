@@ -274,6 +274,18 @@ void camerad::camera_runner() {
     }
 
     const DashcamOverlayInfo overlay = read_dashcam_overlay(sm);
+
+    // 与分发二进制 CameraUSB 的 camera_runner 对齐：每轮先遍历所有相机，取
+    // get_latest_sof() 的最大值作为唯一共享时间戳，再用同一个 frame_id 与
+    // 同一个 SOF/EOF 发布 road 与 wide 两路流，保证 modeld 的
+    // receive_camera_pair 零偏斜配对（|ΔSOF| <= 20ms），不会丢帧。
+    uint64_t shared_ts = 0;
+    for (const CameraConfig& cfg : m_camera_configs) {
+      if (cfg.usb_camera != nullptr) {
+        shared_ts = std::max(shared_ts, cfg.usb_camera->get_latest_sof());
+      }
+    }
+
     frames_total++;
     bool all_connected = !m_camera_configs.empty();
     for (const CameraConfig& cfg : m_camera_configs) {
@@ -299,7 +311,7 @@ void camerad::camera_runner() {
       }
       cam->send_yuv(frame_id, vipc_server, pm,
                     __dashcam_active ? __dashcam_recorder : nullptr,
-                    overlay, __use_wide_cam);
+                    overlay, __use_wide_cam, shared_ts);
     }
     if (all_connected && !modeld_connected) {
       modeld_connected = true;

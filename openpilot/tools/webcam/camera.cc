@@ -58,19 +58,11 @@ bool camera::consume_frame(FrameSlot& out) {
   if (m_slots.empty()) {
     return false;
   }
-  if (m_producer_idx != m_consumer_idx) {
-    out = m_slots[m_consumer_idx];
-    m_last_frame = out;
-    m_consumer_idx = (m_consumer_idx + 1) % m_slots.size();
-    return true;
-  }
-  // Runner and capture run at the same nominal rate. When no new capture has
-  // landed yet, republish the last frame with its original SOF/EOF instead of
-  // leaving a frame_id gap (a gap would mark cameraOdometry invalid).
-  if (m_last_frame.yuv.empty()) {
+  if (m_producer_idx == m_consumer_idx) {
     return false;
   }
-  out = m_last_frame;
+  out = m_slots[m_consumer_idx];
+  m_consumer_idx = (m_consumer_idx + 1) % m_slots.size();
   return true;
 }
 
@@ -538,7 +530,7 @@ void camera::reading_loop(int fd) {
 // Send yuv
 void camera::send_yuv(uint32_t frame_id, VisionIpcServer &vipc_server, PubMaster &pm,
                       DashcamRecorder *dashcam, const DashcamOverlayInfo &overlay,
-                      bool use_wide_cam) {
+                      bool use_wide_cam, uint64_t timestamp) {
   FrameSlot frame;
   if (!consume_frame(frame) || frame.yuv.empty()) {
     // No capture has completed yet; nothing can be published with a valid
@@ -557,8 +549,10 @@ void camera::send_yuv(uint32_t frame_id, VisionIpcServer &vipc_server, PubMaster
   }
   cur_yuv_buf->set_frame_id(frame_id);
 
-  const uint64_t timestamp_sof = frame.sof;
-  const uint64_t timestamp_eof = frame.eof;
+  // Shared timestamp from camera_runner (binary: max of all cameras' get_latest_sof())
+  // guarantees road and wide are published as one synchronized pair with zero skew.
+  const uint64_t timestamp_sof = timestamp ? timestamp : frame.sof;
+  const uint64_t timestamp_eof = timestamp ? timestamp : frame.eof;
   memcpy(cur_yuv_buf->addr, frame.yuv.data(), frame.yuv.size());
 
   const bool dashcam_source = use_wide_cam
@@ -962,7 +956,6 @@ bool camera::init(const char* device, int width, int height, int fps) {
   {
     std::lock_guard<std::mutex> lk(m_mutex);
     m_slots.assign(m_buf_count, FrameSlot());
-    m_last_frame = FrameSlot();
     m_producer_idx = 0;
     m_consumer_idx = 0;
   }
