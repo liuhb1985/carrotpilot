@@ -874,9 +874,9 @@ static void publish_accelerometer(
   auto data = evt.initAccelerometer();
 
   data.setSource(source);
-  data.setVersion(1);
-  data.setSensor(1);
-  data.setType(1);
+  data.getDeprecated().setVersion(1);
+  data.getDeprecated().setSensor(1);
+  data.getDeprecated().setType(1);
   data.setTimestamp(evt.getLogMonoTime());
 
   auto acc = data.initAcceleration();
@@ -884,7 +884,7 @@ static void publish_accelerometer(
   v.set(0, x);
   v.set(1, y);
   v.set(2, z);
-  acc.setStatus(1);
+  acc.getDeprecated().setStatus(1);
 
   pm.send("accelerometer", msg);
 }
@@ -899,9 +899,9 @@ static void publish_gyroscope(
   auto data = evt.initGyroscope();
 
   data.setSource(source);
-  data.setVersion(2);
-  data.setSensor(5);
-  data.setType(16);
+  data.getDeprecated().setVersion(2);
+  data.getDeprecated().setSensor(5);
+  data.getDeprecated().setType(16);
   data.setTimestamp(evt.getLogMonoTime());
 
   auto gyro = data.initGyroUncalibrated();
@@ -909,7 +909,7 @@ static void publish_gyroscope(
   v.set(0, x);
   v.set(1, y);
   v.set(2, z);
-  gyro.setStatus(1);
+  gyro.getDeprecated().setStatus(1);
 
   pm.send("gyroscope", msg);
 }

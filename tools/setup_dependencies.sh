@@ -153,8 +153,11 @@ function install_python_deps() {
   fi
 
   echo "updating uv..."
+  # uv 0.14.0 rejects wheels whose console_scripts names contain '+', such as
+  # "capnpc-c++" from the vendored capnproto wheel (commaai/dependencies).
+  # Pin to the last compatible release until that wheel renames the entry point.
   # ok to fail, can also fail due to installing with brew
-  uv self update || true
+  uv self update 0.13.17 || true
 
   echo "installing python packages..."
   uv sync --frozen --all-extras
