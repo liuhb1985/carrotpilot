@@ -2,8 +2,8 @@
 set -u
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
-SRC="$DIR/camerad-src"
-DIST="$DIR/camerad"
+PREFERRED="$DIR/camerad"
+FALLBACK="$DIR/camerad-src"
 
 log() {
   echo "[webcam] $*" >&2
@@ -22,7 +22,7 @@ trap on_signal TERM INT
 run_with_fallback() {
   local bin="$1"
   shift
-  log "starting source-built webcam binary: camerad-src"
+  log "starting preferred webcam binary: camerad"
   "$bin" "$@" &
   child_pid=$!
   wait "$child_pid"
@@ -40,21 +40,22 @@ if [ -n "${CAMERAD_BIN:-}" ]; then
   exit 127
 fi
 
-# Long-term source of truth: compiled from webcam .cc files.
-# The shipped binary remains only as a rollback fallback.
-if [ -x "$SRC" ]; then
-  run_with_fallback "$SRC" "$@"
+# Prefer the shipped camerad binary (its dual-camera stream is time-aligned and
+# avoids modeld frame drops); fall back to source-built camerad-src.
+if [ -x "$PREFERRED" ]; then
+  run_with_fallback "$PREFERRED" "$@"
   rc=$?
   if [ "$rc" -eq 0 ]; then
     exit 0
   fi
-  log "camerad-src exited with status $rc; falling back to shipped camerad"
-elif [ -x "$DIST" ]; then
-  log "camerad-src unavailable; using shipped camerad"
+  log "camerad exited with status $rc; falling back to source-built camerad-src"
+else
+  log "camerad unavailable or not executable; using source-built camerad-src"
 fi
 
-if [ -x "$DIST" ]; then
-  exec "$DIST" "$@"
+if [ -x "$FALLBACK" ]; then
+  log "starting fallback webcam binary: camerad-src"
+  exec "$FALLBACK" "$@"
 fi
 
 log "no usable webcam binary found in $DIR"

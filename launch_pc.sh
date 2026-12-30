@@ -23,6 +23,11 @@ export PILOT_ROOT
 export FINGERPRINT="HYUNDAI_SANTA_FE"
 export SKIP_FW_QUERY="1"
 
+# PC 上 panda 固件签名常与本版本不匹配，pandad 会尝试 DFU 恢复并因 DFU
+# 设备 serial 不可读而无限循环刷屏；PC 开发模式跳过 pandad（与 SKIP_FW_QUERY 一致）。
+# 实车跑连时取消下面这行注释的 BLOCK，让 pandad 自动刷写匹配固件并连接 panda。
+# export BLOCK="${BLOCK:+$BLOCK,}pandad"
+
 # 本 checkout 独立的参数目录（想共用一套数据就删掉这行）
 export PARAMS_ROOT="$HOME/.comma/params-$(basename "$PILOT_ROOT")"
 
@@ -71,6 +76,27 @@ else
   echo "[launch] WARN: wide camera not found by name '$WIDE_CAM_NAME'" >&2
 fi
 
+# 预编译 webcam camerad 的路径模式判定：只要环境里存在 USE_CAMPATH（即使值为空串或 0）
+# 就进入 PCI_PATH 模式，把 ROAD_CAM 拼成 /dev/v4l/by-path/<ROAD_CAM>；只有完全不设置
+# USE_CAMPATH 才是 VIDEO_NUMBER 模式（ROAD_CAM=2 -> /dev/video2，wide 支持绝对路径）。
+# 因此下面必须 unset USE_CAMPATH（不能写成 USE_CAMPATH= 或 USE_CAMPATH=0）。
+unset USE_CAMPATH
+
+# 保持现有模式：把设备解析成 /dev/videoN，road 传纯数字索引（如 2 -> video2，RYS_RGB 长焦主用），
+# wide 传 /dev/videoN 绝对路径。
+resolve_video_node() {
+  local resolved
+  resolved=$(readlink -f "$1" 2>/dev/null || true)
+  case "$resolved" in
+    /dev/video[0-9]*) echo "$resolved" ;;
+    *) echo "$1" ;;
+  esac
+}
+ROAD_VIDEO="$(resolve_video_node "$ROAD_PATH")"
+WIDE_VIDEO="$(resolve_video_node "$WIDE_PATH")"
+ROAD_INDEX="${ROAD_VIDEO#/dev/video}"
+echo "[launch] camerad ROAD_CAM=$ROAD_INDEX ($ROAD_VIDEO), WIDE_ROAD_CAM_PATH=$WIDE_VIDEO"
+
 # CH347 sensord 可执行文件选择：
 #   0) 尊重外部显式设置的 SENSORD_CH347_BIN
 #   1) 优先用 ch347t.cc 编译的 ./ch347t-src（长期主线）
@@ -96,7 +122,7 @@ fi
 
 # 盲区电子后视镜：需先编译 camera/cam_blindspot（scons camera/cam_blindspot），
 # 并准备 camera/yolov5s.onnx；进程由 manager 默认拉起，DISABLE_CAM_BLINDSPOT 可关闭。
-# 传绝对路径（by-id）让 camerad 直接打开；USE_CAMPATH 留空，避免数字索引被当成 by-path 名称。
+# 传绝对路径（by-id）让 camerad 直接打开；USE_CAMPATH 必须 unset（见上），空值也会被当成 PCI_PATH。
 # 默认走 C++ usbcamerad；外部指定 USE_WEBCAM=1 时改走 Python webcamerad，两者互斥。
 if [ -n "${USE_WEBCAM:-}" ]; then
   unset USE_USBCAM
@@ -156,9 +182,17 @@ if [ "${LAYOUT_GUARD:-0}" = "1" ] && command -v wmctrl >/dev/null 2>&1; then
   ) &
 fi
 
-BIG=1 USE_CAMPATH= \
-  ROAD_CAM="$ROAD_PATH" \
-  WIDE_CAM="$WIDE_PATH" \
-  WIDE_ROAD_CAM_PATH="$WIDE_PATH" \
+# 主界面默认窗口化（不铺满屏幕，可看到后面的盲区等画面）：
+#   FULLSCREEN=1 可强制全屏；SCALE 可缩放窗口尺寸；PCFullscreen 参数不再强制全屏。
+export FULLSCREEN="${FULLSCREEN:-0}"
+export SCALE="${SCALE:-0.75}"
+
+# 盲区画面默认保持真实左右方向；BLINDSPOT_MIRROR=1 可恢复电子后视镜镜像。
+export BLINDSPOT_MIRROR="${BLINDSPOT_MIRROR:-0}"
+
+BIG=1 \
+  ROAD_CAM="$ROAD_INDEX" \
+  WIDE_CAM="$WIDE_VIDEO" \
+  WIDE_ROAD_CAM_PATH="$WIDE_VIDEO" \
   ROAD_CAM_FRAMERATE="${ROAD_CAM_FRAMERATE:-20}" \
   exec python3 openpilot/system/manager/manager.py

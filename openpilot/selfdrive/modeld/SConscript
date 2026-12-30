@@ -50,9 +50,20 @@ else:
   tg_backend = 'CPU'
   tg_flags = f'DEV=CPU' if arch == 'Darwin' else 'DEV=CPU:LLVM'
 
+# PC with an AMD iGPU: compile the driving model for AMD too so modeld keeps up
+# with USB camera frame rate on CPU-bound desktops. Device builds and DM models
+# keep the platform backend above; only modeld's default inputs follow this.
+driving_backend = tg_backend
+driving_flags = tg_flags
+driving_camera_configs = CAMERA_CONFIGS
+if not arch.startswith('larch') and arch != 'Darwin' and 'AMD' in available:
+  driving_backend = 'AMD'
+  driving_flags = 'DEV=AMD'
+  driving_camera_configs = CAMERA_CONFIGS + [(1920, 1080)]  # PC USB camera
+
 tg_devices = { # which device to put jit inputs to at runtime
   'openpilot.selfdrive.modeld.modeld': {
-    'default': {'WARP_DEV': tg_backend, 'QUEUE_DEV': tg_backend},
+    'default': {'WARP_DEV': driving_backend, 'QUEUE_DEV': driving_backend},
     'usbgpu': {'WARP_DEV': tg_backend, 'QUEUE_DEV': 'AMD'}
   },
   'openpilot.selfdrive.modeld.dmonitoringmodeld': {
@@ -97,7 +108,7 @@ frame_skip = ModelConstants.MODEL_RUN_FREQ // ModelConstants.MODEL_CONTEXT_FREQ
 model_builds = []
 regular_prefix = 'big_' if os.getenv('BIG_INTO_SMALL') else ''
 regular_onnx = File(f"models/{regular_prefix}driving_supercombo.onnx").abspath
-model_builds.append((False, modeld_pkl_path(False), get_existing_chunks(regular_onnx), regular_onnx, tg_flags))
+model_builds.append((False, modeld_pkl_path(False), get_existing_chunks(regular_onnx), regular_onnx, driving_flags))
 
 if USBGPU:
   big_manifest = active_manifest()
@@ -107,7 +118,7 @@ if USBGPU:
 
 for usbgpu, pkl_path, driving_onnx_deps, driving_onnx, cmd_flags in model_builds:
   target_pkl_path = File(pkl_path).abspath
-  camera_res_args = ' '.join(f'{cw}x{ch}' for cw, ch in CAMERA_CONFIGS)
+  camera_res_args = ' '.join(f'{cw}x{ch}' for cw, ch in (driving_camera_configs if not usbgpu else CAMERA_CONFIGS))
   # CPU 7 is isolated with isolcpus on AGNOS, so explicitly pin the model
   # compiler there instead of competing with the normal build workload.
   taskset = 'taskset -c 7 ' if arch == 'larch64' else ''

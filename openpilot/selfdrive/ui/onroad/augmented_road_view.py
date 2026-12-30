@@ -218,8 +218,10 @@ class AugmentedRoadView(CameraView):
     rl.draw_rectangle_rounded_lines_ex(border_rect, border_roundness, 10, UI_BORDER_SIZE, border_color)
 
   def _switch_stream_if_needed(self, sm):
-    # PC 上按速度自动切广角/窄角；设备上保留上游的实验模式门控
-    if (PC or sm['selfdriveState'].experimentalMode) and WIDE_CAM in self.available_streams:
+    # PC 上主界面固定显示 ROAD；设备上保留上游的实验模式门控
+    if PC:
+      target = ROAD_CAM
+    elif sm['selfdriveState'].experimentalMode and WIDE_CAM in self.available_streams:
       v_ego = sm['carState'].vEgo
       if v_ego < WIDE_CAM_MAX_SPEED:
         target = WIDE_CAM

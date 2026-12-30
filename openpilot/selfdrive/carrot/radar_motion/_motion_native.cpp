@@ -7,7 +7,7 @@
         "language": "c++",
         "name": "radar_motion._motion_native",
         "sources": [
-            "openpilot/selfdrive/carrot/radar_motion/_motion_native.pyx"
+            "/home/peter/carrotpilot-pc/openpilot/selfdrive/carrot/radar_motion/_motion_native.pyx"
         ]
     },
     "module_name": "radar_motion._motion_native"

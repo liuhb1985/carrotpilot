@@ -1,0 +1,530 @@
+{
+  "generated_at": "2026-12-30T18:27:12",
+  "files": [
+    "/home/peter/carrotpilot-pc/logs/drive_logs/drive_latest.jsonl"
+  ],
+  "rows": 1000,
+  "duration_s": 579.869389,
+  "findings": [
+    {
+      "severity": "critical",
+      "code": "IMU_POSE_ABNORMAL",
+      "message": "livePose roll=31.5° pitch=1.6°，疑似 IMU 安装方向错误或标定失效",
+      "t": 260.308694
+    },
+    {
+      "severity": "critical",
+      "code": "IMU_POSE_ABNORMAL",
+      "message": "livePose roll=146.7° pitch=1.5°，疑似 IMU 安装方向错误或标定失效",
+      "t": 270.312479
+    },
+    {
+      "severity": "critical",
+      "code": "IMU_MOUNT_OR_CALIB",
+      "message": "IMU 姿态异常占比 19.2%（roll/pitch 长期 >30°），优先检查安装方向与 ImuYawOffset"
+    },
+    {
+      "severity": "critical",
+      "code": "IMU_SENSOR_INVALID",
+      "message": "livePose.sensorsOK=false 占比 5.4%，检查 CH347/I2C 数据链路"
+    },
+    {
+      "severity": "warn",
+      "code": "SERVICE_FREQ_BAD:accelerometer",
+      "message": "服务 accelerometer freq_bad 占比 100.0%"
+    },
+    {
+      "severity": "warn",
+      "code": "SERVICE_FREQ_BAD:gyroscope",
+      "message": "服务 gyroscope freq_bad 占比 100.0%"
+    },
+    {
+      "severity": "warn",
+      "code": "SERVICE_FREQ_BAD:blindSpot",
+      "message": "服务 blindSpot freq_bad 占比 99.9%"
+    },
+    {
+      "severity": "warn",
+      "code": "SERVICE_FREQ_BAD:pandaStates",
+      "message": "服务 pandaStates freq_bad 占比 99.8%"
+    },
+    {
+      "severity": "warn",
+      "code": "SERVICE_FREQ_BAD:navInstructionCarrot",
+      "message": "服务 navInstructionCarrot freq_bad 占比 99.8%"
+    },
+    {
+      "severity": "warn",
+      "code": "SERVICE_FREQ_BAD:temperatureSensor",
+      "message": "服务 temperatureSensor freq_bad 占比 99.7%"
+    },
+    {
+      "severity": "warn",
+      "code": "SERVICE_FREQ_BAD:carState",
+      "message": "服务 carState freq_bad 占比 99.2%"
+    },
+    {
+      "severity": "warn",
+      "code": "SERVICE_FREQ_BAD:carOutput",
+      "message": "服务 carOutput freq_bad 占比 99.2%"
+    },
+    {
+      "severity": "warn",
+      "code": "SERVICE_FREQ_BAD:roadCameraState",
+      "message": "服务 roadCameraState freq_bad 占比 99.2%"
+    },
+    {
+      "severity": "warn",
+      "code": "SERVICE_FREQ_BAD:wideRoadCameraState",
+      "message": "服务 wideRoadCameraState freq_bad 占比 99.2%"
+    },
+    {
+      "severity": "warn",
+      "code": "SERVICE_FREQ_BAD:carParams",
+      "message": "服务 carParams freq_bad 占比 99.2%"
+    },
+    {
+      "severity": "warn",
+      "code": "SERVICE_FREQ_BAD:carControl",
+      "message": "服务 carControl freq_bad 占比 99.1%"
+    },
+    {
+      "severity": "warn",
+      "code": "SERVICE_FREQ_BAD:controlsState",
+      "message": "服务 controlsState freq_bad 占比 99.1%"
+    },
+    {
+      "severity": "warn",
+      "code": "SERVICE_FREQ_BAD:selfdriveState",
+      "message": "服务 selfdriveState freq_bad 占比 99.1%"
+    },
+    {
+      "severity": "warn",
+      "code": "SERVICE_FREQ_BAD:liveTracks",
+      "message": "服务 liveTracks freq_bad 占比 99.1%"
+    },
+    {
+      "severity": "warn",
+      "code": "SERVICE_FREQ_BAD:modelV2",
+      "message": "服务 modelV2 freq_bad 占比 99.0%"
+    },
+    {
+      "severity": "warn",
+      "code": "SERVICE_FREQ_BAD:drivingModelData",
+      "message": "服务 drivingModelData freq_bad 占比 99.0%"
+    },
+    {
+      "severity": "warn",
+      "code": "SERVICE_FREQ_BAD:cameraOdometry",
+      "message": "服务 cameraOdometry freq_bad 占比 99.0%"
+    },
+    {
+      "severity": "warn",
+      "code": "SERVICE_FREQ_BAD:livePose",
+      "message": "服务 livePose freq_bad 占比 99.0%"
+    },
+    {
+      "severity": "warn",
+      "code": "SERVICE_FREQ_BAD:liveParameters",
+      "message": "服务 liveParameters freq_bad 占比 99.0%"
+    },
+    {
+      "severity": "warn",
+      "code": "SERVICE_FREQ_BAD:lateralPlan",
+      "message": "服务 lateralPlan freq_bad 占比 99.0%"
+    },
+    {
+      "severity": "warn",
+      "code": "SERVICE_FREQ_BAD:longitudinalPlan",
+      "message": "服务 longitudinalPlan freq_bad 占比 99.0%"
+    },
+    {
+      "severity": "warn",
+      "code": "SERVICE_FREQ_BAD:driverAssistance",
+      "message": "服务 driverAssistance freq_bad 占比 99.0%"
+    },
+    {
+      "severity": "warn",
+      "code": "SERVICE_FREQ_BAD:radarState",
+      "message": "服务 radarState freq_bad 占比 99.0%"
+    },
+    {
+      "severity": "warn",
+      "code": "SERVICE_FREQ_BAD:procLog",
+      "message": "服务 procLog freq_bad 占比 98.8%"
+    },
+    {
+      "severity": "warn",
+      "code": "SERVICE_FREQ_BAD:sendcan",
+      "message": "服务 sendcan freq_bad 占比 94.4%"
+    },
+    {
+      "severity": "warn",
+      "code": "SERVICE_FREQ_BAD:onroadEvents",
+      "message": "服务 onroadEvents freq_bad 占比 54.1%"
+    },
+    {
+      "severity": "warn",
+      "code": "SERVICE_FREQ_BAD:liveDelay",
+      "message": "服务 liveDelay freq_bad 占比 9.5%"
+    },
+    {
+      "severity": "warn",
+      "code": "SERVICE_FREQ_BAD:liveTorqueParameters",
+      "message": "服务 liveTorqueParameters freq_bad 占比 9.3%"
+    },
+    {
+      "severity": "warn",
+      "code": "SERVICE_FREQ_BAD:liveCalibration",
+      "message": "服务 liveCalibration freq_bad 占比 8.8%"
+    },
+    {
+      "severity": "warn",
+      "code": "SERVICE_STALE:errorLogMessage",
+      "message": "服务 errorLogMessage 消息陈旧占比 89.3%"
+    },
+    {
+      "severity": "warn",
+      "code": "SERVICE_STALE:navRoute",
+      "message": "服务 navRoute 消息陈旧占比 50.8%"
+    },
+    {
+      "severity": "warn",
+      "code": "SERVICE_STALE:uiDebug",
+      "message": "服务 uiDebug 消息陈旧占比 6.1%"
+    },
+    {
+      "severity": "warn",
+      "code": "SERVICE_STALE:temperatureSensor",
+      "message": "服务 temperatureSensor 消息陈旧占比 5.8%"
+    },
+    {
+      "severity": "warn",
+      "code": "SERVICE_NOT_ALIVE",
+      "message": "服务 accelerometer 不存活占比 5.4%"
+    },
+    {
+      "severity": "warn",
+      "code": "SERVICE_NOT_ALIVE",
+      "message": "服务 gyroscope 不存活占比 5.4%"
+    },
+    {
+      "severity": "warn",
+      "code": "CAMERA_FRAME_GAP",
+      "message": "road frameId 累计跳号 3783，检查相机/推理采样链路"
+    },
+    {
+      "severity": "warn",
+      "code": "CAMERA_FRAME_GAP",
+      "message": "wide frameId 累计跳号 3783，检查相机/推理采样链路"
+    },
+    {
+      "severity": "warn",
+      "code": "CAMERA_FRAME_GAP",
+      "message": "model frameId 累计跳号 3771，检查相机/推理采样链路"
+    },
+    {
+      "severity": "warn",
+      "code": "CAMERA_FRAME_GAP",
+      "message": "driving_model frameId 累计跳号 3771，检查相机/推理采样链路"
+    },
+    {
+      "severity": "warn",
+      "code": "CAMERA_FRAME_GAP",
+      "message": "camodo frameId 累计跳号 3771，检查相机/推理采样链路"
+    },
+    {
+      "severity": "warn",
+      "code": "FRAME_ID_REGRESSION",
+      "message": "road frameId 回退 2 次，可能存在进程重启或时间戳错乱"
+    },
+    {
+      "severity": "warn",
+      "code": "FRAME_ID_REGRESSION",
+      "message": "wide frameId 回退 2 次，可能存在进程重启或时间戳错乱"
+    },
+    {
+      "severity": "warn",
+      "code": "FRAME_ID_REGRESSION",
+      "message": "model frameId 回退 2 次，可能存在进程重启或时间戳错乱"
+    },
+    {
+      "severity": "warn",
+      "code": "FRAME_ID_REGRESSION",
+      "message": "driving_model frameId 回退 2 次，可能存在进程重启或时间戳错乱"
+    },
+    {
+      "severity": "warn",
+      "code": "FRAME_ID_REGRESSION",
+      "message": "camodo frameId 回退 2 次，可能存在进程重启或时间戳错乱"
+    },
+    {
+      "severity": "warn",
+      "code": "ACTUATOR_MISMATCH:torque",
+      "message": "carControl.torque 与 carOutput 不一致占比 20.6%"
+    },
+    {
+      "severity": "critical",
+      "code": "GRAVITY_DIRECTION_WRONG",
+      "message": "车辆水平时重力未落在设备 z 轴占比 78.9%，疑似 IMU 安装倒置"
+    },
+    {
+      "severity": "warn",
+      "code": "NAV_SPEED_LIMIT_EXCEEDED",
+      "message": "cruiseTarget 超导航限速>3m/s 占比 100.0%"
+    },
+    {
+      "severity": "info",
+      "code": "EVENT",
+      "message": "事件 calibrationIncomplete: 921 次",
+      "event": "calibrationIncomplete",
+      "count": 921
+    },
+    {
+      "severity": "info",
+      "code": "EVENT",
+      "message": "事件 pcmDisable: 921 次",
+      "event": "pcmDisable",
+      "count": 921
+    },
+    {
+      "severity": "info",
+      "code": "EVENT",
+      "message": "事件 commIssue: 921 次",
+      "event": "commIssue",
+      "count": 921
+    },
+    {
+      "severity": "info",
+      "code": "EVENT",
+      "message": "事件 wrongCarMode: 882 次",
+      "event": "wrongCarMode",
+      "count": 882
+    },
+    {
+      "severity": "info",
+      "code": "EVENT",
+      "message": "事件 gasPressedOverride: 752 次",
+      "event": "gasPressedOverride",
+      "count": 752
+    },
+    {
+      "severity": "info",
+      "code": "EVENT",
+      "message": "事件 steerOverride: 444 次",
+      "event": "steerOverride",
+      "count": 444
+    },
+    {
+      "severity": "info",
+      "code": "EVENT",
+      "message": "事件 selfdriveInitializing: 70 次",
+      "event": "selfdriveInitializing",
+      "count": 70
+    },
+    {
+      "severity": "info",
+      "code": "EVENT",
+      "message": "事件 pedalPressed: 44 次",
+      "event": "pedalPressed",
+      "count": 44
+    },
+    {
+      "severity": "info",
+      "code": "EVENT",
+      "message": "事件 controlsMismatch: 3 次",
+      "event": "controlsMismatch",
+      "count": 3
+    }
+  ],
+  "flag_counts": {
+    "service_invalid": 998,
+    "event_overrideLongitudinal": 752,
+    "event_overrideLateral": 444,
+    "event_softDisable": 1842,
+    "invalid:navInstructionCarrot": 998,
+    "invalid:navInstruction": 992,
+    "camera_frame_id_mismatch": 7,
+    "pose_unhealthy": 57,
+    "pose_sensors_invalid": 54,
+    "service_not_alive": 89,
+    "not_alive:accelerometer": 54,
+    "not_alive:gyroscope": 54,
+    "not_alive:temperatureSensor": 23,
+    "not_alive:managerState": 17,
+    "not_alive:carState": 5,
+    "not_alive:carControl": 7,
+    "not_alive:carOutput": 5,
+    "not_alive:controlsState": 7,
+    "not_alive:selfdriveState": 6,
+    "not_alive:sendcan": 31,
+    "not_alive:modelV2": 5,
+    "not_alive:drivingModelData": 5,
+    "not_alive:cameraOdometry": 5,
+    "not_alive:livePose": 5,
+    "not_alive:liveParameters": 5,
+    "not_alive:lateralPlan": 5,
+    "not_alive:longitudinalPlan": 5,
+    "not_alive:driverAssistance": 5,
+    "not_alive:roadCameraState": 4,
+    "not_alive:wideRoadCameraState": 4,
+    "not_alive:radarState": 5,
+    "not_alive:liveTracks": 4,
+    "invalid:carOutput": 2,
+    "invalid:liveCalibration": 5,
+    "invalid:liveDelay": 6,
+    "invalid:livePose": 4,
+    "invalid:liveParameters": 4,
+    "invalid:liveTorqueParameters": 5,
+    "invalid:lateralPlan": 1,
+    "invalid:longitudinalPlan": 1,
+    "invalid:driverAssistance": 4,
+    "invalid:radarState": 1,
+    "pose_inputs_invalid": 3,
+    "event_immediateDisable": 3
+  },
+  "event_counts": {
+    "gasPressedOverride": 752,
+    "steerOverride": 444,
+    "calibrationIncomplete": 921,
+    "pcmDisable": 921,
+    "commIssue": 921,
+    "wrongCarMode": 882,
+    "pedalPressed": 44,
+    "selfdriveInitializing": 70,
+    "controlsMismatch": 3
+  },
+  "metrics": {
+    "age_max_ms": {
+      "road_sof": 2093.978,
+      "wide_sof": 2093.978,
+      "model_eof": 2471.632,
+      "camodo_eof": 2471.632,
+      "pose_ts": 2445.281,
+      "lat_model": 2437.942,
+      "long_model": 2437.942,
+      "radar_cs": 2438.255,
+      "carrot_pos": 49.401,
+      "carrot_navi": 500.119
+    },
+    "age_high": {
+      "road_sof": 5,
+      "wide_sof": 5,
+      "model_eof": 6,
+      "camodo_eof": 6,
+      "pose_ts": 6,
+      "lat_model": 5,
+      "long_model": 5,
+      "radar_cs": 5
+    },
+    "age_negative": {},
+    "stale_services": {
+      "errorLogMessage": 893,
+      "navRoute": 508,
+      "managerState": 47,
+      "accelerometer": 48,
+      "gyroscope": 48,
+      "temperatureSensor": 58,
+      "uiDebug": 61,
+      "carState": 5,
+      "carControl": 7,
+      "carOutput": 5,
+      "controlsState": 7,
+      "selfdriveState": 6,
+      "modelV2": 6,
+      "drivingModelData": 6,
+      "cameraOdometry": 6,
+      "livePose": 6,
+      "lateralPlan": 6,
+      "longitudinalPlan": 6,
+      "roadCameraState": 5,
+      "wideRoadCameraState": 5,
+      "radarState": 6,
+      "liveTracks": 5,
+      "navInstruction": 4,
+      "sendcan": 29,
+      "liveCalibration": 3,
+      "liveParameters": 4,
+      "liveDelay": 3,
+      "liveTorqueParameters": 4,
+      "driverAssistance": 4,
+      "onroadEvents": 6
+    },
+    "frame_gaps": {
+      "road": 3783,
+      "wide": 3783,
+      "model": 3771,
+      "driving_model": 3771,
+      "camodo": 3771
+    },
+    "frame_regressions": {
+      "road": 2,
+      "wide": 2,
+      "model": 2,
+      "driving_model": 2,
+      "camodo": 2
+    },
+    "frame_misaligned": {
+      "road/model": 1,
+      "wide/camodo": 1
+    },
+    "actuator_mismatch": {
+      "torque": 206,
+      "steeringAngleDeg": 17
+    },
+    "control_enable_mismatch": 0,
+    "curvature_mismatch": 0,
+    "long_target_mismatch": 0,
+    "imu_pose_abnormal": 192,
+    "acc_norm_bad": 41,
+    "gravity_bad": 789,
+    "imu_rot_mismatch": 0,
+    "yaw_mismatch": 0,
+    "gps_samples": 0,
+    "gps_no_fix": 0,
+    "gps_speed_mismatch": 0,
+    "nav_samples": 990,
+    "nav_speed_violation": 990,
+    "high_temp": 0,
+    "low_voltage": 0,
+    "lane_missing": 0,
+    "active_samples": 0,
+    "freq_bad_counts": {
+      "carState": 992,
+      "carControl": 991,
+      "carOutput": 992,
+      "controlsState": 991,
+      "selfdriveState": 991,
+      "sendcan": 944,
+      "modelV2": 990,
+      "drivingModelData": 990,
+      "cameraOdometry": 990,
+      "livePose": 990,
+      "liveParameters": 990,
+      "lateralPlan": 990,
+      "longitudinalPlan": 990,
+      "driverAssistance": 990,
+      "roadCameraState": 992,
+      "wideRoadCameraState": 992,
+      "radarState": 990,
+      "liveTracks": 991,
+      "pandaStates": 998,
+      "carParams": 992,
+      "procLog": 988,
+      "accelerometer": 1000,
+      "gyroscope": 1000,
+      "temperatureSensor": 997,
+      "navInstructionCarrot": 998,
+      "blindSpot": 999,
+      "onroadEvents": 541,
+      "liveDelay": 95,
+      "liveTorqueParameters": 93,
+      "liveCalibration": 88,
+      "managerState": 24,
+      "deviceState": 4,
+      "carrotNavi": 4,
+      "peripheralState": 2,
+      "navInstruction": 4
+    }
+  }
+}

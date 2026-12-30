@@ -1088,7 +1088,7 @@ def main():
         row["t"] = 0.0
       rows.append(row)
       write_ring(path, rows)
-      rk.keepTime()
+      rk.keep_time()
   except KeyboardInterrupt:
     pass
   finally:

@@ -18,8 +18,11 @@ def compile_warp(cam_w: int, cam_h: int, model_w: int, model_h: int, frame_skip:
   from openpilot.system.camerad.cameras.nv12_info import get_nv12_info
   from openpilot.selfdrive.modeld import compile_modeld
 
+  # make_warp reads WARP_DEV from compile_modeld's module global; make_warp itself
+  # takes only (nv12, model_w, model_h, frame_skip). Set the global before building.
+  compile_modeld.WARP_DEV = warp_dev
   nv12 = compile_modeld.NV12Frame(cam_w, cam_h, *get_nv12_info(cam_w, cam_h))
-  return TinyJit(compile_modeld.make_warp(nv12, model_w, model_h, frame_skip, warp_dev), prune=True)
+  return TinyJit(compile_modeld.make_warp(nv12, model_w, model_h, frame_skip), prune=True)
 
 
 def load_warp(jits: dict, cam_w: int, cam_h: int, input_shapes: dict, frame_skip: int,

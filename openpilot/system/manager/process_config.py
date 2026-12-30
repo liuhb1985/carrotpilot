@@ -148,7 +148,8 @@ procs = [
 
   NativeProcess("camerad", "openpilot/system/camerad", ["./camerad"], driverview, enabled=not WEBCAM and not USBCAM),
   PythonProcess("webcamerad", "openpilot.tools.webcam.camerad", driverview, enabled=WEBCAM and not USBCAM),
-  # C++ 版 webcam camerad：优先运行源码编译的 camerad-src；失败或不可用时回退随仓库分发的 camerad。
+  # C++ 版 webcam camerad：优先运行随仓库分发的 camerad（双相机时间对齐，避免 modeld 丢帧）；
+  # 不可用或退出非 0 时回退源码编译的 camerad-src。
   NativeProcess("usbcamerad", "openpilot/tools/webcam", ["bash", "./camerad_wrapper.sh"], driverview, enabled=USBCAM and not WEBCAM),
   # USB 盲区摄像头采集 + YOLO 检测 + VisionIPC 推流（电子后视镜）
   NativeProcess("cam_blindspot", "camera", ["./cam_blindspot"], always_run, enabled=PC and not DISABLE_CAM_BLINDSPOT),

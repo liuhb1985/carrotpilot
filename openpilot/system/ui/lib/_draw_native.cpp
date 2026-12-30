@@ -7,7 +7,7 @@
         "language": "c++",
         "name": "lib._draw_native",
         "sources": [
-            "openpilot/system/ui/lib/_draw_native.pyx"
+            "/home/peter/carrotpilot-pc/openpilot/system/ui/lib/_draw_native.pyx"
         ]
     },
     "module_name": "lib._draw_native"

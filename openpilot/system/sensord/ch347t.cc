@@ -575,6 +575,38 @@ static bool detect_ch347_backend(std::string &dev_path,
   static std::mutex detect_mutex;
   std::lock_guard<std::mutex> lock(detect_mutex);
 
+  // 内核 AYSTARIK 驱动 (mfd-ch347 + i2c-ch347) 绑定 CH347 的 I2C 接口时，
+  // 用户态 libch347 无法再访问该 USB 接口；禁用 CH347 用户态后端，
+  // 让 main() 改用内核 /dev/i2c-* 后端（detect_imu_i2c_bus）。
+  {
+    DIR *d = opendir("/sys/bus/usb/drivers/ch347");
+    if (d != nullptr) {
+      bool kernel_bound = false;
+      struct dirent *ent = nullptr;
+      while ((ent = readdir(d)) != nullptr) {
+        const std::string n = ent->d_name;
+        if (n == "." || n == ".." || n == "bind" || n == "unbind" ||
+            n == "module" || n == "uevent") {
+          continue;
+        }
+        kernel_bound = true;
+        break;
+      }
+      closedir(d);
+      if (kernel_bound) {
+        static time_t last_warn = 0;
+        const time_t now = time(nullptr);
+        if (now - last_warn > 60) {
+          cloudlog_e(INFO, "system/sensord/ch347t.cc", 0,
+                     "detect_ch347_backend",
+                     "Kernel ch347 I2C driver bound; using native I2C backend");
+          last_warn = now;
+        }
+        return false;
+      }
+    }
+  }
+
   const char *env_dev = std::getenv("SENSORD_CH347_DEV");
   const char *env_lib = std::getenv("SENSORD_CH347_LIB");
 
@@ -874,9 +906,6 @@ static void publish_accelerometer(
   auto data = evt.initAccelerometer();
 
   data.setSource(source);
-  data.setVersion(1);
-  data.setSensor(1);
-  data.setType(1);
   data.setTimestamp(evt.getLogMonoTime());
 
   auto acc = data.initAcceleration();
@@ -884,7 +913,6 @@ static void publish_accelerometer(
   v.set(0, x);
   v.set(1, y);
   v.set(2, z);
-  acc.setStatus(1);
 
   pm.send("accelerometer", msg);
 }
@@ -899,9 +927,6 @@ static void publish_gyroscope(
   auto data = evt.initGyroscope();
 
   data.setSource(source);
-  data.setVersion(2);
-  data.setSensor(5);
-  data.setType(16);
   data.setTimestamp(evt.getLogMonoTime());
 
   auto gyro = data.initGyroUncalibrated();
@@ -909,7 +934,6 @@ static void publish_gyroscope(
   v.set(0, x);
   v.set(1, y);
   v.set(2, z);
-  gyro.setStatus(1);
 
   pm.send("gyroscope", msg);
 }

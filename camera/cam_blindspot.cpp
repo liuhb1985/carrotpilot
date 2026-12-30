@@ -51,6 +51,13 @@ static bool use_vision_ipc_wide() {
   return value != nullptr && value[0] != '\0' && string(value) != "0";
 }
 
+// 盲区画面水平镜像开关：默认关闭，画面方向与真实左右一致；
+// 设置 BLINDSPOT_MIRROR=1 可恢复电子后视镜镜像效果。
+static bool blindspot_mirror_enabled() {
+  const char* value = getenv("BLINDSPOT_MIRROR");
+  return value != nullptr && value[0] != '\0' && string(value) != "0";
+}
+
 #define FW_VERSION "1.0.02"
 
 std::vector<std::string> devices;
@@ -591,8 +598,10 @@ static void publish_vipc_side(VisionStreamType stream_type, const cv::Mat& bgr_f
         resized = bgr_frame;
     }
 
-    // 电子后视镜效果：水平镜像，使画面方向与车内后视镜一致
-    cv::flip(resized, resized, 1);
+    // 盲区画面默认保持真实左右方向；仅在 BLINDSPOT_MIRROR=1 时做电子后视镜水平镜像
+    if (blindspot_mirror_enabled()) {
+      cv::flip(resized, resized, 1);
+    }
 
     cv::Mat yuv_i420;
     cv::cvtColor(resized, yuv_i420, cv::COLOR_BGR2YUV_I420);
@@ -1588,8 +1597,10 @@ void mouse_callback(int event, int x, int y, int flags, void* userdata) {
         if (local_y < 0) local_y = 0;
         if (local_y >= img_h) local_y = img_h - 1;
 
-        // display uses cv::flip(img, flipped, 1) => horizontal mirror, so convert
-        local_x = img_w - 1 - local_x;
+        // display mirrors horizontally only when BLINDSPOT_MIRROR=1, so convert then
+        if (blindspot_mirror_enabled()) {
+          local_x = img_w - 1 - local_x;
+        }
     }
 
     auto distance = [](cv::Point a, cv::Point b) { return std::sqrt((a.x-b.x)*(a.x-b.x)+(a.y-b.y)*(a.y-b.y)); };
@@ -1704,10 +1715,12 @@ void display_loop() {
                         cv::resize(img, img, cv::Size(width, height));
                     }
 
-                    // 确定性水平镜像：对盲区画面做固定镜像，避免镜像来回闪烁
-                    cv::Mat flipped_img;
-                    cv::flip(img, flipped_img, 1);
-                    img = flipped_img;
+                    // 默认保持真实左右方向；仅在 BLINDSPOT_MIRROR=1 时做水平镜像
+                    if (blindspot_mirror_enabled()) {
+                      cv::Mat flipped_img;
+                      cv::flip(img, flipped_img, 1);
+                      img = flipped_img;
+                    }
 
                     int c = i / cols;
                     int r = i % cols;
@@ -1732,8 +1745,10 @@ void display_loop() {
                     if (shared_images[i].empty()) continue;
                     std::string window_name = "Camera " + std::to_string(i);
                     cv::Mat img = shared_images[i];
-                    // 确定性水平镜像，避免依据检测闪烁
-                    cv::Mat flipped; cv::flip(img, flipped, 1); img = flipped;
+                    // 默认保持真实左右方向；仅在 BLINDSPOT_MIRROR=1 时做水平镜像
+                    if (blindspot_mirror_enabled()) {
+                      cv::Mat flipped; cv::flip(img, flipped, 1); img = flipped;
+                    }
                     cv::imshow(window_name, img);
 
                     // 为每个摄像头创建ROI区域数据（用于多窗口模式切换编辑）
