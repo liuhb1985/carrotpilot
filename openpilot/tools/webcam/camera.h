@@ -162,10 +162,11 @@ public:
 
   bool read_frame(std::vector<void*>& buffers, std::vector<size_t>& buffer_sizes, void*& out_data, size_t& out_size);
 
-  // Existing source-path entry point.
+  // Mirrors the shipped CameraUSB::send_yuv(..., unsigned long timestamp):
+  // timestamp is the fallback SOF (get_latest_sof()) for a slot without SOF.
   void send_yuv(uint32_t frame_id, VisionIpcServer &vipc_server, PubMaster &pm,
                 DashcamRecorder *dashcam, const DashcamOverlayInfo &overlay,
-                bool use_wide_cam);
+                bool use_wide_cam, unsigned long timestamp = 0);
 
 private:
   const char* m_device;            // device . /dev/video0

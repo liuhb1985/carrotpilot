@@ -220,6 +220,14 @@ void camerad::camera_runner() {
       vipc_server.create_buffers(cfg.stream_type, 20, cfg.width, cfg.height);
     }
   }
+  // Shipped binary camera_runner order: create both VIPC buffer sets first,
+  // then start both capture threads, then start the listener. This keeps road
+  // and wide on the same startup clock with no first-frame mismatch.
+  for (const CameraConfig& cfg : m_camera_configs) {
+    if (cfg.usb_camera != nullptr) {
+      cfg.usb_camera->run();
+    }
+  }
   vipc_server.start_listener();
 
   // 有界等待首帧订阅者（二进制 connect_to_vipc_server 行为），10s 超时后继续空转等待。
@@ -299,7 +307,7 @@ void camerad::camera_runner() {
       }
       cam->send_yuv(frame_id, vipc_server, pm,
                     __dashcam_active ? __dashcam_recorder : nullptr,
-                    overlay, __use_wide_cam);
+                    overlay, __use_wide_cam, cam->get_latest_sof());
     }
     if (all_connected && !modeld_connected) {
       modeld_connected = true;
@@ -432,12 +440,8 @@ void camerad::run() {
   }
 #endif
 
-  for (const CameraConfig& cfg : m_camera_configs) {
-      if (cfg.usb_camera != nullptr) {
-        cfg.usb_camera->run();
-      }
-  }
-
+  // Capture threads are started inside camera_runner after both VIPC buffer
+  // sets exist (matching the shipped binary).
   std::thread th_cam(&camerad::camera_runner, this);
   th_cam.join();
   __dashcam_recorder = nullptr;

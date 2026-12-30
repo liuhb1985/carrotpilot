@@ -530,7 +530,9 @@ void camera::reading_loop(int fd) {
             m_frame_queue.push(std::move(mjpeg_data_copy));
         }
 
-        usleep(100);
+        // No extra sleep: read_frame() blocks on select(), so both camera
+        // threads publish SOF at the actual V4L2 frame arrival without
+        // accumulating an artificial phase offset between road and wide.
     }
     std::cout << "[READING-LOOP] Exiting for " << m_type << std::endl;
 }
@@ -538,7 +540,7 @@ void camera::reading_loop(int fd) {
 // Send yuv
 void camera::send_yuv(uint32_t frame_id, VisionIpcServer &vipc_server, PubMaster &pm,
                       DashcamRecorder *dashcam, const DashcamOverlayInfo &overlay,
-                      bool use_wide_cam) {
+                      bool use_wide_cam, unsigned long timestamp) {
   FrameSlot frame;
   if (!consume_frame(frame) || frame.yuv.empty()) {
     // No capture has completed yet; nothing can be published with a valid
@@ -557,8 +559,10 @@ void camera::send_yuv(uint32_t frame_id, VisionIpcServer &vipc_server, PubMaster
   }
   cur_yuv_buf->set_frame_id(frame_id);
 
-  const uint64_t timestamp_sof = frame.sof;
-  const uint64_t timestamp_eof = frame.eof;
+  // Shipped binary semantics: fall back to the camera's latest SOF so both
+  // streams always publish a non-zero, same-clock timestamp pair.
+  const uint64_t timestamp_sof = frame.sof ? frame.sof : static_cast<uint64_t>(timestamp);
+  const uint64_t timestamp_eof = frame.eof ? frame.eof : timestamp_sof;
   memcpy(cur_yuv_buf->addr, frame.yuv.data(), frame.yuv.size());
 
   const bool dashcam_source = use_wide_cam
