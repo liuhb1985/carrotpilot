@@ -79,6 +79,27 @@ else
   echo "[launch] WARN: wide camera not found by name '$WIDE_CAM_NAME'" >&2
 fi
 
+# 预编译 camerad 二进制的路径模式判定：只要环境里存在 USE_CAMPATH（即使值为空串或 0）
+# 就进入 PCI_PATH 模式，把 ROAD_CAM 拼成 /dev/v4l/by-path/<ROAD_CAM>；只有完全不设置
+# USE_CAMPATH 才是 VIDEO_NUMBER 模式（ROAD_CAM=2 -> /dev/video2，wide 支持绝对路径）。
+# 因此下面必须 unset USE_CAMPATH（不能写成 USE_CAMPATH= 或 USE_CAMPATH=0）。
+unset USE_CAMPATH
+
+# 保持二进制契约：把设备解析成 /dev/videoN，road 传纯数字索引（如 2 -> video2，RYS_RGB 长焦主用），
+# wide 传 /dev/videoN 绝对路径。
+resolve_video_node() {
+  local resolved
+  resolved=$(readlink -f "$1" 2>/dev/null || true)
+  case "$resolved" in
+    /dev/video[0-9]*) echo "$resolved" ;;
+    *) echo "$1" ;;
+  esac
+}
+ROAD_VIDEO="$(resolve_video_node "$ROAD_PATH")"
+WIDE_VIDEO="$(resolve_video_node "$WIDE_PATH")"
+ROAD_INDEX="${ROAD_VIDEO#/dev/video}"
+echo "[launch] camerad ROAD_CAM=$ROAD_INDEX ($ROAD_VIDEO), WIDE_ROAD_CAM_PATH=$WIDE_VIDEO"
+
 # CH347 sensord 可执行文件选择：
 #   0) 尊重外部显式设置的 SENSORD_CH347_BIN
 #   1) 优先用随仓库分发的 ./ch347t 二进制
@@ -104,7 +125,7 @@ fi
 
 # 盲区电子后视镜：需先编译 camera/cam_blindspot（scons camera/cam_blindspot），
 # 并准备 camera/yolov5s.onnx；进程由 manager 默认拉起，DISABLE_CAM_BLINDSPOT 可关闭。
-# 传绝对路径（by-id）让 camerad 直接打开；USE_CAMPATH 留空，避免数字索引被当成 by-path 名称。
+# 传绝对路径（by-id）让 camerad 直接打开；USE_CAMPATH 必须 unset（见上），空值也会被当成 PCI_PATH。
 # 默认走 C++ usbcamerad；外部指定 USE_WEBCAM=1 时改走 Python webcamerad，两者互斥。
 if [ -n "${USE_WEBCAM:-}" ]; then
   unset USE_USBCAM
@@ -115,29 +136,20 @@ else
 fi
 
 # 借鉴 cpv9-pc-dst 的开机后布局守护：默认关闭。
-# 启用后只读取主窗实际几何，把日志终端贴到主窗下方并在启动初期短暂置顶；
-# 不设置主窗尺寸/全屏，raylib 的分辨率自适应和黑边居中逻辑完全保留。
+# 启用后只读取主窗实际几何，把日志终端贴到主窗下方；
+# 不置顶、不抢占焦点，随时可用 Alt+Tab 切换窗口，主窗可自由缩放/全屏。
 if [ "${LAYOUT_GUARD:-0}" = "1" ] && command -v wmctrl >/dev/null 2>&1; then
   (
-    ui_on_top_seconds="${UI_ON_TOP_SECONDS:-10}"
     elapsed=0
     aligned_ui=""
-    release_at=-1
     log_win="${WINDOWID:-}"
     while [ "$elapsed" -lt 40 ]; do
       ui_win=$(wmctrl -l 2>/dev/null | grep -Ei '(^|[[:space:]])UI$|openpilot|MainWindow' \
                | grep -vEi 'code|chrome|firefox' | head -n 1 | cut -d' ' -f1)
       if [ -n "$ui_win" ] && [ "$ui_win" != "$aligned_ui" ]; then
-        if [ "$ui_on_top_seconds" -gt 0 ]; then
-          wmctrl -i -r "$ui_win" -b add,above 2>/dev/null || true
-          wmctrl -i -a "$ui_win" 2>/dev/null || true
-          release_at=$((elapsed + ui_on_top_seconds * 2))
-        fi
+        # 清除可能残留的置顶状态，确保 UI 不始终居于前面
+        wmctrl -i -r "$ui_win" -b remove,above 2>/dev/null || true
         aligned_ui="$ui_win"
-      fi
-      if [ -n "$aligned_ui" ] && [ "$release_at" -ge 0 ] && [ "$elapsed" -ge "$release_at" ]; then
-        wmctrl -i -r "$aligned_ui" -b remove,above 2>/dev/null || true
-        release_at=-1
       fi
 
       target_y=0
@@ -158,15 +170,20 @@ if [ "${LAYOUT_GUARD:-0}" = "1" ] && command -v wmctrl >/dev/null 2>&1; then
       sleep 0.5
       elapsed=$((elapsed + 1))
     done
-    if [ -n "$aligned_ui" ]; then
-      wmctrl -i -r "$aligned_ui" -b remove,above 2>/dev/null || true
-    fi
   ) &
 fi
 
-BIG=1 USE_CAMPATH= \
-  ROAD_CAM="$ROAD_PATH" \
-  WIDE_CAM="$WIDE_PATH" \
-  WIDE_ROAD_CAM_PATH="$WIDE_PATH" \
+# 主界面默认窗口化（不铺满屏幕、不置顶，可 Alt+Tab 切换并用鼠标拖动缩放）：
+#   FULLSCREEN=1 可强制全屏；SCALE 可缩放窗口尺寸；PCFullscreen 参数不再强制全屏。
+export FULLSCREEN="${FULLSCREEN:-0}"
+export SCALE="${SCALE:-0.75}"
+
+# 盲区画面默认保持真实左右方向；BLINDSPOT_MIRROR=1 可恢复电子后视镜镜像。
+export BLINDSPOT_MIRROR="${BLINDSPOT_MIRROR:-0}"
+
+BIG=1 \
+  ROAD_CAM="$ROAD_INDEX" \
+  WIDE_CAM="$WIDE_VIDEO" \
+  WIDE_ROAD_CAM_PATH="$WIDE_VIDEO" \
   ROAD_CAM_FRAMERATE="${ROAD_CAM_FRAMERATE:-20}" \
   exec python3 openpilot/system/manager/manager.py

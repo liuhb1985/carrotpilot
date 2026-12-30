@@ -6,6 +6,7 @@ from msgq.visionipc import VisionStreamType
 from openpilot.selfdrive.ui import UI_BORDER_SIZE
 from openpilot.selfdrive.ui.carrot_param_cache import BorderParamSnapshot, TimedSnapshotCache, read_border_params
 from openpilot.selfdrive.ui.ui_state import ui_state, UIStatus
+from openpilot.system.hardware import PC
 from openpilot.selfdrive.ui.onroad.alert_renderer import AlertRenderer
 from openpilot.selfdrive.ui.onroad.amap_view import AmapMapView
 from openpilot.selfdrive.ui.onroad.driver_preview import DriverPreview
@@ -218,9 +219,10 @@ class AugmentedRoadView(CameraView):
     rl.draw_rectangle_rounded_lines_ex(border_rect, border_roundness, 10, UI_BORDER_SIZE, border_color)
 
   def _switch_stream_if_needed(self, sm):
-    # 去掉"必须实验模式"的限制：非实验模式也按速度自动切广角/窄角（对齐 sunnypilot-pc / dragonpilot）
-    # if sm['selfdriveState'].experimentalMode and WIDE_CAM in self.available_streams:
-    if WIDE_CAM in self.available_streams:
+    # PC 上主界面固定显示 ROAD（长焦 RYS_RGB）；设备上保留上游的实验模式门控
+    if PC:
+      target = ROAD_CAM
+    elif sm['selfdriveState'].experimentalMode and WIDE_CAM in self.available_streams:
       v_ego = sm['carState'].vEgo
       if v_ego < WIDE_CAM_MAX_SPEED:
         target = WIDE_CAM

@@ -651,6 +651,9 @@ class GuiApplication:
         flags |= rl.ConfigFlags.FLAG_VSYNC_HINT
       if self._fullscreen:
         flags |= rl.ConfigFlags.FLAG_FULLSCREEN_MODE
+      elif PC:
+        # 窗口模式下允许拖动边框放大/缩小，不置顶，随时可 Alt+Tab 切换
+        flags |= rl.ConfigFlags.FLAG_WINDOW_RESIZABLE
       rl.set_config_flags(flags)
 
       # 全屏时用显示器原生分辨率建窗口，避免 GLFW 按请求尺寸去切换显示模式
@@ -1033,6 +1036,7 @@ class GuiApplication:
           yield False
           continue
 
+        self._handle_window_resize()
         self._release_unused_render_texture()
         # Start/stop can happen during widget rendering. Pair begin/end with the
         # target selected at frame start, never a newly allocated recording one.
@@ -1464,9 +1468,11 @@ class GuiApplication:
 
     # 应用 raylib 窗口状态(使用显示器当前分辨率，不会改变显示模式)
     if enabled:
+      rl.clear_window_state(rl.ConfigFlags.FLAG_WINDOW_RESIZABLE)
       rl.set_window_state(rl.ConfigFlags.FLAG_FULLSCREEN_MODE)
     else:
       rl.clear_window_state(rl.ConfigFlags.FLAG_FULLSCREEN_MODE)
+      rl.set_window_state(rl.ConfigFlags.FLAG_WINDOW_RESIZABLE)
 
     self._monitor_size = self._get_monitor_size()
     self._recompute_layout()
@@ -1486,6 +1492,36 @@ class GuiApplication:
     # 回到窗口模式时确保窗口尺寸与缩放后尺寸一致
     if not self._fullscreen:
       rl.set_window_size(self._scaled_width, self._scaled_height)
+
+    rl.set_mouse_scale(1 / self._scale, 1 / self._scale)
+    rl.set_mouse_offset(int(round(-self._offset_x)), int(round(-self._offset_y)))
+    self._mouse.set_transform(self._scale, (self._offset_x, self._offset_y))
+
+  def _handle_window_resize(self) -> None:
+    """窗口模式下拖动边框缩放后，等比重算 UI 缩放并居中，重建纹理与鼠标映射。"""
+    if not PC or self._fullscreen or not rl.is_window_resized():
+      return
+    win_w, win_h = rl.get_screen_width(), rl.get_screen_height()
+    if win_w <= 0 or win_h <= 0:
+      return
+
+    self._scale = max(0.3, min(win_w / self._width, win_h / self._height))
+    self._canvas_width = self._width
+    self._canvas_height = self._height
+    self._scaled_width = int(self._canvas_width * self._scale)
+    self._scaled_height = int(self._canvas_height * self._scale)
+    self._scaled_width += self._scaled_width % 2
+    self._scaled_height += self._scaled_height % 2
+    self._offset_x = max(0.0, (win_w - self._scaled_width) / 2.0)
+    self._offset_y = max(0.0, (win_h - self._scaled_height) / 2.0)
+
+    # 这里不调用 set_window_size，避免与用户的拖拽尺寸形成反馈循环
+    if self._render_texture is not None:
+      rl.unload_render_texture(self._render_texture)
+      self._render_texture = None
+    if self._scale != 1.0 or BURN_IN_MODE or RECORD:
+      self._render_texture = rl.load_render_texture(self._scaled_width, self._scaled_height)
+      rl.set_texture_filter(self._render_texture.texture, rl.TextureFilter.TEXTURE_FILTER_BILINEAR)
 
     rl.set_mouse_scale(1 / self._scale, 1 / self._scale)
     rl.set_mouse_offset(int(round(-self._offset_x)), int(round(-self._offset_y)))

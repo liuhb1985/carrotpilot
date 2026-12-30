@@ -314,9 +314,14 @@ class CameraView(Widget):
     rl.end_shader_mode()
 
   def _ensure_connection(self) -> bool:
+    # Discover streams with a static query that needs no connection. On PC
+    # camerad may publish only WIDE_ROAD while the default stream is ROAD;
+    # connecting to the absent ROAD stream marks is_connected() True with
+    # num_buffers=0, so refreshing only after a successful connect deadlocks
+    # the stream switcher. Always refresh so it can move to an available stream.
+    self.available_streams = VisionIpcClient.available_streams(self._name, block=False)
     if not self.client.is_connected():
       self.frame = None
-      self.available_streams.clear()
 
       # Throttle connection attempts
       current_time = rl.get_time()
@@ -329,7 +334,6 @@ class CameraView(Widget):
 
       cloudlog.debug(f"Connected to {self._name} stream: {self._stream_type}, buffers: {self.client.num_buffers}")
       self._initialize_textures()
-      self.available_streams = self.client.available_streams(self._name, block=False)
 
     return True
 

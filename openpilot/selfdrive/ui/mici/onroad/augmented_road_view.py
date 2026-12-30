@@ -4,6 +4,7 @@ import pyray as rl
 from openpilot.cereal import messaging, car, log
 from msgq.visionipc import VisionStreamType
 from openpilot.selfdrive.ui.ui_state import ui_state
+from openpilot.system.hardware import PC
 from openpilot.selfdrive.ui.render_diagnostics import RenderDiagnostics
 from openpilot.selfdrive.ui.overlay_state import OverlayState
 from openpilot.system.ui.lib import native_draw, native_geometry, native_text
@@ -363,9 +364,10 @@ class AugmentedRoadView(CameraView):
     return max(0, min(ui_state.show_model_view, 3))
 
   def _switch_stream_if_needed(self, sm):
-    # 去掉"必须实验模式"的限制：非实验模式也按速度自动切广角/窄角（对齐 sunnypilot-pc / dragonpilot）
-    # if sm['selfdriveState'].experimentalMode and WIDE_CAM in self.available_streams:
-    if WIDE_CAM in self.available_streams:
+    # PC 上主界面固定显示 ROAD（长焦 RYS_RGB）；设备上保留上游的实验模式门控
+    if PC:
+      target = ROAD_CAM
+    elif sm['selfdriveState'].experimentalMode and WIDE_CAM in self.available_streams:
       v_ego = sm['carState'].vEgo
       if v_ego < WIDE_CAM_MAX_SPEED:
         target = WIDE_CAM
