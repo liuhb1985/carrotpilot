@@ -85,7 +85,7 @@ static DashcamOverlayInfo read_dashcam_overlay(SubMaster& sm) {
     info.lead_d_rel = lead.getDRel();
   }
   if (sm.valid("controlsState")) {
-    info.ap = sm["controlsState"].getControlsState().getActive();
+    info.ap = sm["controlsState"].getControlsState().getDeprecated().getActive();
   }
   return info;
 }

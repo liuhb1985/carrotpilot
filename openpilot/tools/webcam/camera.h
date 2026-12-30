@@ -84,6 +84,9 @@ struct CameraConfig {
     int actual_width = 0;
     int actual_height = 0;
     std::unique_ptr<camera> usb_camera;
+    CameraConfig() = default;
+    CameraConfig(CameraConfig&&) = default;
+    CameraConfig& operator=(CameraConfig&&) = default;
     ~CameraConfig();
 };
 

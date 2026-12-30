@@ -1,7 +1,12 @@
-Import('env', 'arch', 'messaging', 'common', 'visionipc')
+Import('env', 'arch', 'messaging', 'common', 'visionipc', 'ffmpeg_libs')
 
 # cameradu-compatible decode path: libyuv MJPGToNV12 + FFmpeg MJPEG recorder.
-libs = [common, messaging, visionipc, "yuv", "jpeg", "avformat", "avcodec", "avutil"]
+# Use ffmpeg_libs so static FFmpeg builds also pull in va/va-drm/drm/transitive deps.
+# Link the vendored libyuv that provides MJPGToNV12 explicitly: resolving "-lyuv"
+# by name can pick the pip libyuv in .venv, which does not include MJPGToNV12.
+vendored_libyuv = File('#third_party/libyuv/x86_64/lib/libyuv.a')
+yuv_lib = vendored_libyuv if vendored_libyuv.exists() else "yuv"
+libs = [common, messaging, visionipc, yuv_lib, "jpeg"] + ffmpeg_libs
 
 if arch == "x86_64":
   camera_obj = env.Object([ 'camera.cc', 'camerad.cc', 'dashcam_recorder.cc'])

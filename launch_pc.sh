@@ -23,11 +23,19 @@ export PILOT_ROOT
 export FINGERPRINT="HYUNDAI_SANTA_FE"
 export SKIP_FW_QUERY="1"
 
+# panda 通信由 pandad 负责；当前 panda 固件签名已与仓库匹配，不再屏蔽 pandad。
+# 若需临时排除 pandad，可外部显式设置 BLOCK。
+
 # 本 checkout 独立的参数目录（想共用一套数据就删掉这行）
 export PARAMS_ROOT="$HOME/.comma/params-$(basename "$PILOT_ROOT")"
 
 # 放开 panda 的 USB 权限
 sudo chmod -R 777 /dev/bus/usb/* 2>/dev/null
+
+# 设备上的 /data 路径（carrot_man 的 toggle_values.json、tmux.log 等硬编码依赖），
+# PC 上补齐这些目录，避免 save_toggle_values / TMUX creation 报错。
+sudo mkdir -p /data/media /data/params 2>/dev/null
+sudo chown -R "$(id -un):$(id -gn)" /data 2>/dev/null
 
 source .venv/bin/activate || { echo "缺少 .venv，先运行 tools/op.sh setup" >&2; exit 1; }
 
