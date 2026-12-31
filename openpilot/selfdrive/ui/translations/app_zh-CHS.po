@@ -1527,3 +1527,43 @@ msgstr "请重启设备以应用更新"
 #: openpilot/selfdrive/selfdrived/events.py
 msgid "Park safely before rebooting your device"
 msgstr "请安全停车后再重启设备"
+
+#: openpilot/selfdrive/selfdrived/events.py
+msgid "Auto Hold Active"
+msgstr "自动驻车已激活"
+
+#: openpilot/selfdrive/selfdrived/events.py
+msgid "Rebooting into Dashcam Mode"
+msgstr "正在重启进入行车记录仪模式"
+
+#: openpilot/selfdrive/selfdrived/events.py
+msgid "CAN Controller Fault"
+msgstr "CAN 控制器故障"
+
+#: openpilot/selfdrive/selfdrived/events.py
+msgid "CAN Controller Fault: Check Connections"
+msgstr "CAN 控制器故障：请检查连接"
+
+#: openpilot/selfdrive/selfdrived/events.py
+msgid "SCC Controller Fault"
+msgstr "原厂 SCC 控制器故障"
+
+#: openpilot/selfdrive/selfdrived/events.py
+msgid "SCC Lead Data Frozen"
+msgstr "原厂 SCC 前车数据冻结"
+
+#: openpilot/selfdrive/selfdrived/events.py
+msgid "SCC Lead Data Unavailable"
+msgstr "原厂 SCC 前车数据不可用"
+
+#: openpilot/selfdrive/selfdrived/events.py
+msgid "Forward Collision-Avoidance Fault"
+msgstr "前方防碰撞辅助故障"
+
+#: openpilot/selfdrive/selfdrived/events.py
+msgid "전방 물체 주의"
+msgstr "注意前方物体"
+
+#: openpilot/selfdrive/selfdrived/events.py
+msgid "전방을 확인하고 감속을 준비하세요"
+msgstr "请观察前方并准备减速"

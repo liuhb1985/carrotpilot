@@ -14,6 +14,9 @@ EventName = log.OnroadEvent.EventName
 
 @pytest.fixture
 def session(monkeypatch):
+  # Alert text expectations are English; keep them independent from the
+  # user's persistent UI language setting.
+  monkeypatch.setattr(events, 'tr', lambda text: text)
   state, cs = drive()
   state.sm.frame = 550
   state.nnff_alerted = False

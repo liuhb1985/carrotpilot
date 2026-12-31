@@ -254,16 +254,34 @@ def test_selfdrive_step_disables_and_blocks_reentry():
 def test_final_can_boundary_neutralizes_queued_control():
   path = Path(__file__).parents[2] / 'car/card.py'
   tree = ast.parse(path.read_text(encoding='utf-8'))
-  guard = next(n for n in ast.walk(tree) if isinstance(n, ast.If)
-               and ast.unparse(n.test) == "self.params.get_bool('ImpactDashcamReboot')")
+  reboot_guard = None
+  for node in ast.walk(tree):
+    if not isinstance(node, ast.If):
+      continue
+    test = node.test
+    if isinstance(test, ast.Name):
+      assigned = any(
+        isinstance(parent, ast.Assign) and len(parent.targets) == 1
+        and isinstance(parent.targets[0], ast.Name) and parent.targets[0].id == test.id
+        and 'ImpactDashcamReboot' in ast.unparse(parent.value)
+        for parent in ast.walk(tree)
+      )
+      if assigned:
+        reboot_guard = node
+        break
+    elif 'ImpactDashcamReboot' in ast.unparse(test):
+      reboot_guard = node
+      break
+  assert reboot_guard is not None, 'ImpactDashcamReboot guard not found in card.py'
   cc = car.CarControl.new_message()
   cc.enabled = cc.latActive = cc.longActive = True
   cc.actuators.accel = 2.0
   cc.actuators.torque = 0.8
   cc.cruiseControl.resume = cc.cruiseControl.override = True
-  ns = {'self': SimpleNamespace(params={REBOOT_KEY: True}), 'CC': cc.as_reader(),
+  params = SimpleNamespace(get_bool=lambda key: key == REBOOT_KEY)
+  ns = {'self': SimpleNamespace(params=params, impact_reboot=True), 'CC': cc.as_reader(),
         'CS': SimpleNamespace(cruiseState=SimpleNamespace(enabled=True)), 'car': car}
-  exec(compile(ast.fix_missing_locations(ast.Module(body=guard.body, type_ignores=[])), str(path), 'exec'), ns)
+  exec(compile(ast.fix_missing_locations(ast.Module(body=reboot_guard.body, type_ignores=[])), str(path), 'exec'), ns)
   result = ns['CC']
   assert not result.enabled and not result.latActive and not result.longActive
   assert result.actuators.accel == result.actuators.torque == 0
