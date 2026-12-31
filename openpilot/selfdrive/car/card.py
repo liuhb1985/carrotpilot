@@ -559,6 +559,11 @@ class Car:
         self.params.put_bool("OnroadCycleRequested", True)
       else:
         cloudlog.warning("Cruise MAIN long press ignored: vehicle has no openpilot controller")
+    elif self.cruise_main_toggle.short_press and CS.cruiseState.available:
+      # 短按 CRUISE 主开关即可请求启用横向控制，不必再等 RES/SET。
+      # selfdrived 仍执行 NO_ENTRY / panda controls_allowed 门控；pcmCruise 车型
+      # 由 carController.make_spam_button 自动发送 RES 触发原车 SCC 以解锁安全放行。
+      CS.buttonEnable = True
 
     publish_start_ns = time.monotonic_ns()
     self.state_publish(CS)

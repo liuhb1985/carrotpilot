@@ -26,6 +26,7 @@ class TestCruiseMainOpenpilotToggle(unittest.TestCase):
 
     self.assertFalse(toggle.update([button_event(True)], engaged=False, now=1.0))
     self.assertFalse(toggle.update([button_event(False)], engaged=False, now=1.5))
+    self.assertTrue(toggle.short_press)
 
   def test_long_press_is_blocked_while_engaged(self):
     toggle = CruiseMainOpenpilotToggle(MAIN_BUTTON)
