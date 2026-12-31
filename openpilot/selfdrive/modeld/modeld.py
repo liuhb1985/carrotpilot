@@ -20,6 +20,7 @@ from openpilot.common.filter_simple import FirstOrderFilter
 from openpilot.common.realtime import config_realtime_process, DT_MDL
 from openpilot.common.transformations.camera import DEVICE_CAMERAS
 from openpilot.system.camerad.cameras.nv12_info import get_nv12_info
+from openpilot.system.hardware import HARDWARE
 from openpilot.common.transformations.model import get_warp_matrix
 from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper
 from openpilot.selfdrive.controls.lib.desire_lib.boundary_observer import BoundaryObserver
@@ -292,6 +293,13 @@ def main(demo=False):
   cloudlog.warning(f"connected main cam with buffer size: {vipc_client_main.buffer_len} ({vipc_client_main.width} x {vipc_client_main.height})")
   if use_extra_client:
     cloudlog.warning(f"connected extra cam with buffer size: {vipc_client_extra.buffer_len} ({vipc_client_extra.width} x {vipc_client_extra.height})")
+  if HARDWARE.get_device_type() == 'pc':
+    # 透视变换用的是配置里的相机内参，摄像头实际分辨率不同就会投影错位
+    configured = DEVICE_CAMERAS[('pc', 'unknown')].fcam
+    if (vipc_client_main.width, vipc_client_main.height) != configured.size:
+      cloudlog.warning(f"PC camera {vipc_client_main.width}x{vipc_client_main.height} differs from the configured "
+                       f"{configured.width}x{configured.height}; set the camera resolution or the intrinsics in "
+                       f"common/transformations/camera.py")
 
   st = time.monotonic()
   cloudlog.warning("loading model")

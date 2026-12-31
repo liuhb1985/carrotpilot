@@ -46,11 +46,13 @@ class DeviceCameraConfig:
       if not isinstance(getattr(self, cam), _NoneCameraConfig):
         yield cam, getattr(self, cam)
 
-_ar_ox_fisheye = CameraConfig(1928, 1208, 567.0)  # focal length probably wrong? magnification is not consistent across frame
+_ar_ox_fisheye = CameraConfig(1920, 1080, 700.0)  # focal length probably wrong? magnification is not consistent across frame
 _os_fisheye = CameraConfig(2688 // 2, 1520 // 2, 567.0 / 4 * 3)
-_ar_ox_config = DeviceCameraConfig(CameraConfig(1928, 1208, 2648.0), _ar_ox_fisheye, _ar_ox_fisheye)
+_ar_ox_config = DeviceCameraConfig(CameraConfig(1920, 1080, 2172.0), _ar_ox_fisheye, _ar_ox_fisheye)
 _os_config = DeviceCameraConfig(CameraConfig(2688 // 2, 1520 // 2, 1522.0 * 3 / 4), _os_fisheye, _os_fisheye)
 _neo_config = DeviceCameraConfig(CameraConfig(1164, 874, 910.0), CameraConfig(816, 612, 650.0), _NoneCameraConfig())
+# PC 也直接用 _ar_ox_config：USB 摄像头按 1920x1080 近似，
+# 调 PC 的广角/焦距只需要改上面 _ar_ox_fisheye 这一处。
 
 DEVICE_CAMERAS = {
   # A "device camera" is defined by a device type and sensor
@@ -64,7 +66,7 @@ DEVICE_CAMERAS = {
   ("unknown", "ar0231"): _ar_ox_config,
   ("unknown", "ox03c10"): _ar_ox_config,
 
-  # simulator (emulates a tici)
+  # simulator / PC，接 USB 摄像头时沿用 tici(ar_ox) 的 1920x1080 近似内参
   ("pc", "unknown"): _ar_ox_config,
 }
 prods = itertools.product(('tici', 'tizi', 'mici'), (('ar0231', _ar_ox_config), ('ox03c10', _ar_ox_config), ('os04c10', _os_config)))
