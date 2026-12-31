@@ -89,8 +89,10 @@ def process_hud_alert(enabled, fingerprint, hud_control):
   # initialize to no line visible
   # TODO: this is not accurate for all cars
   sys_state = 1
-  if hud_control.leftLaneVisible and hud_control.rightLaneVisible or sys_warning:  # HUD alert only display when LKAS status is active
-    sys_state = 3 if enabled or sys_warning else 4
+  if enabled or sys_warning:
+    sys_state = 3
+  elif hud_control.leftLaneVisible and hud_control.rightLaneVisible:
+    sys_state = 4
   elif hud_control.leftLaneVisible:
     sys_state = 5
   elif hud_control.rightLaneVisible:
@@ -607,7 +609,8 @@ class CarController(CarControllerBase):
     set_speed_in_units = hud_control.setSpeed * (CV.MS_TO_KPH if CS.is_metric else CV.MS_TO_MPH)
 
     # HUD messages
-    sys_warning, sys_state, left_lane_warning, right_lane_warning = process_hud_alert(CC.enabled, self.car_fingerprint,
+    lat_or_enabled = CC.latActive or CC.enabled
+    sys_warning, sys_state, left_lane_warning, right_lane_warning = process_hud_alert(lat_or_enabled, self.car_fingerprint,
                                                                                       hud_control)
 
     active_speed_decel = hud_control.activeCarrot == 3 and self.activeCarrot != 3 # 3: Speed Decel
@@ -662,7 +665,7 @@ class CarController(CarControllerBase):
       if camera_scc:
         can_sends.extend(hyundaicanfd.create_steering_messages_camera_scc(self.frame, self.packer, self.CP, self.CAN, CC, apply_steer_req, apply_torque, CS, apply_angle, steering_authority, angle_control))
       else:
-        can_sends.extend(hyundaicanfd.create_steering_messages(self.packer, self.CP, self.CAN, CC.enabled, apply_steer_req, apply_torque, apply_angle, steering_authority, angle_control))
+        can_sends.extend(hyundaicanfd.create_steering_messages(self.packer, self.CP, self.CAN, lat_or_enabled, apply_steer_req, apply_torque, apply_angle, steering_authority, angle_control))
 
       # prevent LFA from activating on HDA2 by sending "no lane lines detected" to ADAS ECU
       if self.frame % 5 == 0 and hda2 and not camera_scc:
@@ -740,11 +743,15 @@ class CarController(CarControllerBase):
         else:
           can_sends.extend(self.create_button_messages(CC, CS, use_clu11=False))
     else:
+      santa_fe = self.CP.carFingerprint in (CAR.HYUNDAI_SANTA_FE, CAR.HYUNDAI_SANTA_FE_2022,
+                                           CAR.HYUNDAI_SANTA_FE_HEV_2022, CAR.HYUNDAI_SANTA_FE_PHEV_2022)
       if CS.lkas11 is not None:
         if self.lkas11_active:
+          left_lane = lat_or_enabled or hud_control.leftLaneVisible
+          right_lane = lat_or_enabled or hud_control.rightLaneVisible
           can_sends.append(hyundaican.create_lkas11(self.packer, self.frame, self.CP, apply_torque, apply_steer_req,
-                                                    torque_fault, CS.lkas11, sys_warning, sys_state, CC.enabled,
-                                                    hud_control.leftLaneVisible, hud_control.rightLaneVisible,
+                                                    torque_fault, CS.lkas11, sys_warning, sys_state, lat_or_enabled,
+                                                    left_lane, right_lane,
                                                     left_lane_warning, right_lane_warning, self.is_ldws_car,
                                                     dm_alert=hud_control.driverMonitoringAlert))
         self.lkas11_active = True
@@ -771,8 +778,8 @@ class CarController(CarControllerBase):
                                                 CC.cruiseControl.override, use_fca, self.CP, CS, self.soft_hold_mode))
 
 
-      # 20 Hz LFA MFA message
-      if self.frame % 5 == 0 and self.CP.flags & HyundaiFlags.SEND_LFA.value:
+      # 20 Hz LFA MFA message (Santa Fe variants always send it so LFA_Icon_State turns green)
+      if self.frame % 5 == 0 and (self.CP.flags & HyundaiFlags.SEND_LFA.value or santa_fe):
         can_sends.append(hyundaican.create_lfahda_mfc(self.packer, CC, self.blinking_signal))
 
       # 5 Hz ACC options

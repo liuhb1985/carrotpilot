@@ -33,7 +33,7 @@ from openpilot.selfdrive.controls.lib.cutin_alert import (
   promoted_cutin_candidates,
 )
 
-from openpilot.system.hardware import HARDWARE
+from openpilot.system.hardware import HARDWARE, PC
 from openpilot.system.version import get_build_metadata
 
 REPLAY = "REPLAY" in os.environ
@@ -54,6 +54,12 @@ AlertLevel = log.DriverMonitoringState.AlertLevel
 MonitoringPolicy = log.DriverMonitoringState.MonitoringPolicy
 
 IGNORED_SAFETY_MODES = (SafetyModel.silent, SafetyModel.noOutput)
+
+
+def ignore_driver_monitoring(cp_not_car: bool, simulation: bool, pc: bool, webcam: bool) -> bool:
+  # process_config 在 PC 默认 usbcamerad 路径下禁用 dmonitoringd，
+  # 此时车型指纹仍可能是真实车辆（notCar=False），不能等待该消息而报 commIssue。
+  return cp_not_car or simulation or (pc and not webcam)
 
 
 class SelfdriveD:
@@ -92,10 +98,13 @@ class SelfdriveD:
 
     # Optional advisory input must not become a controls-readiness dependency.
     ignore = self.sensor_packets + self.gps_packets + ['alertDebug', 'liveTracks']
+    # launch_pc 默认使用 usbcamerad，process_config 会禁用 dmonitoringd；
+    # 此时 CP 仍是真实车型指纹（notCar=False），不能把缺失的
+    # driverMonitoringState 当作进程通信故障而阻止接入。
+    if ignore_driver_monitoring(self.CP.notCar, SIMULATION, PC, os.getenv("USE_WEBCAM") is not None):
+      ignore += ['driverMonitoringState']
     if SIMULATION:
       ignore += ['driverCameraState', 'managerState']
-    if self.CP.notCar or SIMULATION:
-      ignore += ['driverMonitoringState']
 
     if REPLAY:
       # no vipc in replay will make them ignored anyways
