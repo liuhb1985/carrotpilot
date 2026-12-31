@@ -1527,6 +1527,32 @@ void load_rois(const std::string& filename){
     std::cout << "[ROI] Loaded " << temp_polygons.size() / 2 << " cameras from rois.txt" << std::endl;
 }
 
+// ---------------- 单窗口拼接网格 ----------------
+// 按实际有效画面数选择列/行（参考 cpv9-pc-dst）：单摄像头 1x1，不拼接也不留空白黑格。
+static void single_window_grid(int valid_count, int& cols, int& rows) {
+    if (valid_count <= 1) {
+        cols = 1;
+        rows = 1;
+    } else if (valid_count <= 2) {
+        cols = 2;
+        rows = 1;
+    } else if (valid_count <= 4) {
+        cols = 2;
+        rows = 2;
+    } else {
+        cols = 3;
+        rows = (valid_count + 2) / 3;
+    }
+}
+
+// 单摄 wide 流经 letterbox 后上下存在黑边，显示窗口里裁掉只保留 16:9 有效区。
+static int single_window_crop_y(int frame_w, int frame_h) {
+    if (!use_vision_ipc_wide() || frame_w <= 0 || frame_h <= 0) return 0;
+    const int active_h = std::min(frame_h, frame_w * 9 / 16);
+    if (active_h <= 0 || active_h >= frame_h) return 0;
+    return (frame_h - active_h) / 2;
+}
+
 // ---------------- ROI 鼠标回调 ----------------
 void mouse_callback(int event, int x, int y, int flags, void* userdata) {
     // userdata包含摄像头ID
@@ -1572,34 +1598,45 @@ void mouse_callback(int event, int x, int y, int flags, void* userdata) {
             img_w = shared_images[cam_id].cols;
             img_h = shared_images[cam_id].rows;
         }
-    }
+        if (img_w > 0) {
+            if (single_window) {
+                // compute grid layout same as display_loop
+                int valid_count = 0;
+                int cell_index = 0;
+                for (size_t i = 0; i < shared_images.size(); ++i) {
+                    const cv::Mat& m = shared_images[i];
+                    if (m.empty() || m.cols <= 10 || m.rows <= 10) continue;
+                    if ((int)i < cam_id) cell_index++;
+                    valid_count++;
+                }
+                int cols = 1, rows = 1;
+                single_window_grid(std::max(valid_count, 1), cols, rows);
+                const int cell_w = img_w;
+                const int cell_h = (valid_count <= 1) ? (img_h - 2 * single_window_crop_y(img_w, img_h)) : img_h;
+                const int col = cell_index % cols;
+                const int row = cell_index / cols;
+                local_x = x - col * cell_w;
+                local_y = y - row * cell_h;
+                // 单摄 wide 裁剪显示时，显示坐标需加回被裁掉的上下黑边
+                if (valid_count <= 1) {
+                    local_y += single_window_crop_y(img_w, img_h);
+                }
+            } else {
+                // multi-window: x,y already local to the window
+                local_x = x;
+                local_y = y;
+            }
 
-    if (img_w > 0) {
-        if (single_window) {
-            // compute grid layout same as display_loop
-            int cam_count = (int)shared_images.size();
-            int cols = (cam_count > 4) ? 3 : 2;
-            int c = cam_id / cols;
-            int r = cam_id % cols;
-            int offset_x = c * img_w;
-            int offset_y = r * img_h;
-            local_x = x - offset_x;
-            local_y = y - offset_y;
-        } else {
-            // multi-window: x,y already local to the window
-            local_x = x;
-            local_y = y;
-        }
+            // clamp
+            if (local_x < 0) local_x = 0;
+            if (local_x >= img_w) local_x = img_w - 1;
+            if (local_y < 0) local_y = 0;
+            if (local_y >= img_h) local_y = img_h - 1;
 
-        // clamp
-        if (local_x < 0) local_x = 0;
-        if (local_x >= img_w) local_x = img_w - 1;
-        if (local_y < 0) local_y = 0;
-        if (local_y >= img_h) local_y = img_h - 1;
-
-        // display mirrors horizontally only when BLINDSPOT_MIRROR=1, so convert then
-        if (blindspot_mirror_enabled()) {
-          local_x = img_w - 1 - local_x;
+            // display mirrors horizontally only when BLINDSPOT_MIRROR=1, so convert then
+            if (blindspot_mirror_enabled()) {
+              local_x = img_w - 1 - local_x;
+            }
         }
     }
 
@@ -1696,12 +1733,27 @@ void display_loop() {
                 int height = shared_images[valid_index].rows;
                 int type = shared_images[valid_index].type();
 
-                int cols = (cam_count > 4) ? 3 : 2;
-                int rows = (cam_count + cols - 1) / cols;
+                // 统计实际有效画面数（cam_max_num 可能大于实际在线的摄像头数）
+                int valid_count = 0;
+                for (int i = 0; i < cam_count; ++i) {
+                    if (!shared_images[i].empty() && shared_images[i].cols > 10 && shared_images[i].rows > 10)
+                        valid_count++;
+                }
+                if (valid_count == 0) goto wait_next;
 
-                cv::Mat combined = cv::Mat::zeros(rows * height, cols * width, type);
+                // 按有效画面数决定网格：单摄 1x1，不留右侧空白黑格
+                int cols = 1, rows = 1;
+                single_window_grid(valid_count, cols, rows);
+
+                // 单摄 wide 流去 letterbox：窗口内容保持 16:9，无上下黑边
+                const int crop_y = (valid_count <= 1) ? single_window_crop_y(width, height) : 0;
+                const int cell_w = width;
+                const int cell_h = height - 2 * crop_y;
+
+                cv::Mat combined = cv::Mat::zeros(rows * cell_h, cols * cell_w, type);
 
                 bool has_any_frame = false;
+                int frame_idx = 0;
 
                 for (int i = 0; i < cam_count; ++i) {
                     if (shared_images[i].empty() || shared_images[i].cols < 10 || shared_images[i].rows < 10)
@@ -1714,6 +1766,11 @@ void display_loop() {
                     if (img.cols != width || img.rows != height) {
                         cv::resize(img, img, cv::Size(width, height));
                     }
+                    if (crop_y > 0) {
+                        img = img(cv::Rect(0, crop_y, cell_w, cell_h));
+                    } else if (img.cols != cell_w || img.rows != cell_h) {
+                        cv::resize(img, img, cv::Size(cell_w, cell_h));
+                    }
 
                     // 默认保持真实左右方向；仅在 BLINDSPOT_MIRROR=1 时做水平镜像
                     if (blindspot_mirror_enabled()) {
@@ -1722,15 +1779,31 @@ void display_loop() {
                       img = flipped_img;
                     }
 
-                    int c = i / cols;
-                    int r = i % cols;
-                    cv::Rect roi(c * width, r * height, width, height);
+                    int col = frame_idx % cols;
+                    int row = frame_idx / cols;
+                    cv::Rect roi(col * cell_w, row * cell_h, cell_w, cell_h);
                     img.copyTo(combined(roi));
+                    frame_idx++;
 
                     has_any_frame = true;
                 }
 
                 if (has_any_frame && combined.cols > 0 && combined.rows > 0) {
+                    // 窗口需为 WINDOW_NORMAL 才能被窗口管理器（wmctrl）自由平铺；
+                    // 默认 WINDOW_AUTOSIZE 下 imshow 每帧按图像尺寸重置窗口，外部设置会失效。
+                    static bool window_init = false;
+                    static int last_cols = 0;
+                    static int last_rows = 0;
+                    if (!window_init) {
+                        cv::namedWindow("All Cameras", cv::WINDOW_NORMAL);
+                        cv::setWindowProperty("All Cameras", cv::WND_PROP_ASPECT_RATIO, cv::WINDOW_KEEPRATIO);
+                        window_init = true;
+                    }
+                    if (combined.cols != last_cols || combined.rows != last_rows) {
+                        cv::resizeWindow("All Cameras", combined.cols, combined.rows);
+                        last_cols = combined.cols;
+                        last_rows = combined.rows;
+                    }
                     cv::imshow("All Cameras", combined);
 
                     // 为单窗口模式注册鼠标回调

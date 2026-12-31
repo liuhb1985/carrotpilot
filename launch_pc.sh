@@ -132,60 +132,227 @@ else
   export USE_USBCAM=1
 fi
 
-# 借鉴 cpv9-pc-dst 的开机后布局守护：默认关闭。
-# 启用后只读取主窗实际几何，把日志终端贴到主窗下方并在启动初期短暂置顶；
-# 不设置主窗尺寸/全屏，raylib 的分辨率自适应和黑边居中逻辑完全保留。
-if [ "${LAYOUT_GUARD:-0}" = "1" ] && command -v wmctrl >/dev/null 2>&1; then
+# -----------------------------------------------------------------------------
+# 三窗平铺布局（参考 cpv9-pc-dst start_carrotpilot_with_layout.sh）：
+#   顶行   ：主界面 UI 窗口（占满屏幕宽度，高度按 UI 2:1 设计比例由 SCALE 决定）
+#   底行左 ：盲区窗口 cam_blindspot 的 "All Cameras"（16:9，填满底行高度）
+#   底行右 ：当前终端日志窗口（填满剩余空间）
+# 依赖 X11 下的 wmctrl（可选 xprop/xrandr）。LAYOUT_GUARD=0 可完全关闭平铺，
+# 关闭时保持原来的行为（UI 默认 SCALE=0.75，不做任何窗口搬运）。
+# -----------------------------------------------------------------------------
+detect_screen_size() {
+  local geom="" w="" h=""
+  if command -v xrandr >/dev/null 2>&1; then
+    # xrandr: "Screen 0: ... current 2048 x 1536, maximum ..."
+    geom=$(xrandr --current 2>/dev/null | awk '/ current /{for(i=1;i<=NF;i++) if($i=="current"){print $(i+1), $(i+3); exit}}')
+  fi
+  if [ -z "$geom" ] && command -v xdpyinfo >/dev/null 2>&1; then
+    # xdpyinfo: "dimensions:    2048x1536 pixels (...)"
+    geom=$(xdpyinfo 2>/dev/null | awk '/dimensions:/{gsub("x"," "); print $2, $3; exit}')
+  fi
+  w=${geom%% *}
+  h=${geom##* }
+  case "$w" in ''|*[!0-9]*) w=2048 ;; esac
+  case "$h" in ''|*[!0-9]*) h=1536 ;; esac
+  echo "$w $h"
+}
+
+LAYOUT_GUARD="${LAYOUT_GUARD:-1}"
+TILE_ENABLED=0
+SCREEN_W=2048
+SCREEN_H=1536
+if [ "$LAYOUT_GUARD" = "1" ] && command -v wmctrl >/dev/null 2>&1; then
+  TILE_ENABLED=1
+  read -r SCREEN_W SCREEN_H <<EOF
+$(detect_screen_size)
+EOF
+  echo "[launch] tiled layout enabled, screen ${SCREEN_W}x${SCREEN_H}"
+fi
+
+# 主界面默认窗口化（不铺满屏幕，可看到下方平铺的盲区/日志画面）：
+#   FULLSCREEN=1 可强制全屏；SCALE 可缩放窗口尺寸；PCFullscreen 参数不再强制全屏。
+#   平铺启用且用户未显式指定 SCALE 时，按屏幕宽度自动算缩放让 UI 占满顶行
+#   （2048x1536 -> SCALE≈0.9481，UI 2048x1024，底行剩 512 给盲区+日志）。
+if [ -z "${SCALE:-}" ]; then
+  if [ "$TILE_ENABLED" = "1" ]; then
+    SCALE=$(awk -v w="$SCREEN_W" -v h="$SCREEN_H" \
+      'BEGIN { s1=w/2160.0; s2=(h*0.70)/1080.0; s=(s1<s2)?s1:s2; if (s>1.0) s=1.0; if (s<0.30) s=0.30; printf "%.4f", s }')
+  else
+    SCALE=0.75
+  fi
+fi
+export SCALE
+
+# 给当前终端起个固定标题，方便布局守护按标题兜底定位日志窗口
+if [ -t 1 ]; then
+  printf '\033]0;CarrotPilot Log\007' 2>/dev/null || true
+fi
+
+if [ "$TILE_ENABLED" = "1" ]; then
   (
+    set +e
+    guard_seconds="${LAYOUT_GUARD_SECONDS:-60}"
     ui_on_top_seconds="${UI_ON_TOP_SECONDS:-10}"
     elapsed=0
-    aligned_ui=""
+    stable=0
     release_at=-1
+    aligned_ui=""
+    aligned_cam=""
+    aligned_term=""
     log_win="${WINDOWID:-}"
-    while [ "$elapsed" -lt 40 ]; do
-      ui_win=$(wmctrl -l 2>/dev/null | grep -Ei '(^|[[:space:]])UI$|openpilot|MainWindow' \
-               | grep -vEi 'code|chrome|firefox' | head -n 1 | cut -d' ' -f1)
-      if [ -n "$ui_win" ] && [ "$ui_win" != "$aligned_ui" ]; then
-        if [ "$ui_on_top_seconds" -gt 0 ]; then
-          wmctrl -i -r "$ui_win" -b add,above 2>/dev/null || true
-          wmctrl -i -a "$ui_win" 2>/dev/null || true
-          release_at=$((elapsed + ui_on_top_seconds * 2))
-        fi
-        aligned_ui="$ui_win"
+
+    find_ui_win() {
+      wmctrl -l 2>/dev/null | grep -Ei '(^|[[:space:]])UI$|openpilot|MainWindow' \
+        | grep -vEi 'code|chrome|firefox|terminal' | head -n 1 | cut -d' ' -f1
+    }
+    find_cam_win() {
+      wmctrl -l 2>/dev/null | grep -Ei 'All Cameras' \
+        | grep -vEi 'code|chrome|firefox' | head -n 1 | cut -d' ' -f1
+    }
+    resolve_term_win() {
+      if [ -n "${log_win:-}" ] && wmctrl -l 2>/dev/null | awk '{print $1}' | grep -qx "$log_win"; then
+        echo "$log_win"
+        return
       fi
+      # 优先沿进程树向上找终端窗口（配合 _NET_WM_PID）
+      local pid=$$
+      local id=""
+      while [ "$pid" -gt 1 ]; do
+        id=$(wmctrl -lp 2>/dev/null | awk -v p="$pid" '$3 == p {print $1; exit}')
+        if [ -n "$id" ]; then
+          echo "$id"
+          return
+        fi
+        pid=$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')
+        case "$pid" in ''|*[!0-9]*) break ;; esac
+      done
+      # 兜底按标题匹配
+      wmctrl -l 2>/dev/null | grep -Ei 'Log Window|CarrotPilot Log|terminal|gnome-terminal|konsole|xterm|alacritty|kitty|bash|zsh' \
+        | grep -vEi 'code|chrome|firefox' | head -n 1 | cut -d' ' -f1
+    }
+    win_geom() {
+      wmctrl -l -G 2>/dev/null | awk -v id="$1" '$1 == id {print $3, $4, $5, $6; exit}'
+    }
+    undecorate() {
+      # 去掉标题栏/边框：wmctrl 支持因 WM 而异，同时设置 _MOTIF_WM_HINTS 兜底
+      wmctrl -i -r "$1" -b remove,fullscreen,maximized_horz,maximized_vert,decorations 2>/dev/null
+      if command -v xprop >/dev/null 2>&1; then
+        xprop -id "$1" -f _MOTIF_WM_HINTS 32c -set _MOTIF_WM_HINTS "0x2, 0x0, 0x0, 0x0, 0x0" 2>/dev/null
+      fi
+      return 0
+    }
+    set_geom() { # $1=id $2=x $3=y $4=w $5=h；几何已一致返回 1，改变返回 0
+      local cur
+      cur=$(win_geom "$1")
+      [ "$cur" = "$2 $3 $4 $5" ] && return 1
+      wmctrl -i -r "$1" -e 0,"$2","$3","$4","$5" 2>/dev/null
+      return 0
+    }
+
+    # UI 窗口尺寸由 raylib 的 SCALE 决定（渲染纹理固定为 scaled 尺寸，外部拉大只会在
+    # 右侧/底部留黑），这里只负责搬运；UI 尚未出现时先用预期高度算底行起点。
+    expected_ui_h=$(awk -v s="${SCALE:-0.75}" 'BEGIN { v=int(1080*s); if (v%2!=0) v+=1; print v }')
+
+    while [ "$elapsed" -lt $((guard_seconds * 2)) ]; do
+      ui_win=$(find_ui_win)
+      ui_x=""
+      ui_y=""
+      ui_w=""
+      ui_h=""
+      if [ -n "$ui_win" ]; then
+        if [ "$ui_win" != "$aligned_ui" ]; then
+          undecorate "$ui_win"
+          if [ "$ui_on_top_seconds" -gt 0 ]; then
+            wmctrl -i -r "$ui_win" -b add,above 2>/dev/null
+            wmctrl -i -a "$ui_win" 2>/dev/null
+            release_at=$((elapsed + ui_on_top_seconds * 2))
+          fi
+          aligned_ui="$ui_win"
+        fi
+        ui_geom=$(win_geom "$ui_win")
+        ui_x=$(echo "$ui_geom" | awk '{print $1}')
+        ui_y=$(echo "$ui_geom" | awk '{print $2}')
+        ui_w=$(echo "$ui_geom" | awk '{print $3}')
+        ui_h=$(echo "$ui_geom" | awk '{print $4}')
+        if [ -n "$ui_x" ] && [ -n "$ui_y" ] && [ -n "$ui_w" ] && [ -n "$ui_h" ]; then
+          if set_geom "$ui_win" 0 0 "$ui_w" "$ui_h"; then
+            echo "[layout] UI -> 0,0 ${ui_w}x${ui_h}"
+          fi
+        fi
+      fi
+
       if [ -n "$aligned_ui" ] && [ "$release_at" -ge 0 ] && [ "$elapsed" -ge "$release_at" ]; then
-        wmctrl -i -r "$aligned_ui" -b remove,above 2>/dev/null || true
+        wmctrl -i -r "$aligned_ui" -b remove,above 2>/dev/null
         release_at=-1
       fi
 
-      target_y=0
-      if [ -n "$ui_win" ]; then
-        geom=$(wmctrl -l -G 2>/dev/null | awk -v id="$ui_win" '$1 == id { print; exit }')
-        actual_y=$(echo "$geom" | awk '{print $4}')
-        actual_h=$(echo "$geom" | awk '{print $6}')
-        if [ -n "$actual_y" ] && [ -n "$actual_h" ] && \
-           [ "$actual_y" -eq "$actual_y" ] 2>/dev/null && \
-           [ "$actual_h" -eq "$actual_h" ] 2>/dev/null; then
-          target_y=$((actual_y + actual_h))
+      # 底行起始 Y：以 UI 实际底边为准，UI 尚未出现时用预期高度
+      target_y=$expected_ui_h
+      if [ -n "${ui_y:-}" ] && [ -n "${ui_h:-}" ]; then
+        target_y=$((ui_y + ui_h))
+      fi
+      strip_h=$((SCREEN_H - target_y))
+      if [ "$strip_h" -ge 120 ]; then
+        cam_h=$strip_h
+        cam_w=$((cam_h * 16 / 9))
+        max_cam_w=$((SCREEN_W / 2))
+        if [ "$cam_w" -gt "$max_cam_w" ]; then
+          # 宽度受限时按 16:9 反算高度，避免窗口内出现黑边
+          cam_w=$((max_cam_w / 2 * 2))
+          cam_h=$((cam_w * 9 / 16))
+          cam_h=$((cam_h / 2 * 2))
+        else
+          cam_w=$((cam_w / 2 * 2))
+        fi
+        term_x=$cam_w
+        term_w=$((SCREEN_W - term_x))
+        term_h=$strip_h
+
+        cam_win=$(find_cam_win)
+        if [ -n "$cam_win" ]; then
+          if [ "$cam_win" != "$aligned_cam" ]; then
+            undecorate "$cam_win"
+            aligned_cam="$cam_win"
+          fi
+          if set_geom "$cam_win" 0 "$target_y" "$cam_w" "$cam_h"; then
+            echo "[layout] blindspot -> 0,${target_y} ${cam_w}x${cam_h}"
+          fi
+        fi
+
+        term_win=$(resolve_term_win)
+        if [ -n "$term_win" ]; then
+          if [ "$term_win" != "$aligned_term" ]; then
+            undecorate "$term_win"
+            aligned_term="$term_win"
+          fi
+          if set_geom "$term_win" "$term_x" "$target_y" "$term_w" "$term_h"; then
+            echo "[layout] terminal -> ${term_x},${target_y} ${term_w}x${term_h}"
+          fi
         fi
       fi
-      if [ -n "$log_win" ] && [ "$target_y" -gt 0 ]; then
-        wmctrl -i -r "$log_win" -e 0,0,"$target_y",1280,360 2>/dev/null || true
+
+      # 三个窗口都对上且置顶已解除后，连续稳定若干轮再退出
+      if [ -n "$aligned_ui" ] && [ -n "$aligned_cam" ] && [ -n "$aligned_term" ] && [ "$release_at" -lt 0 ]; then
+        stable=$((stable + 1))
+        [ "$stable" -ge 4 ] && break
+      else
+        stable=0
       fi
 
       sleep 0.5
       elapsed=$((elapsed + 1))
     done
+
     if [ -n "$aligned_ui" ]; then
-      wmctrl -i -r "$aligned_ui" -b remove,above 2>/dev/null || true
+      wmctrl -i -r "$aligned_ui" -b remove,above 2>/dev/null
     fi
+    echo "[layout] tiled layout guard finished"
   ) &
 fi
 
-# 主界面默认窗口化（不铺满屏幕，可看到后面的盲区等画面）：
-#   FULLSCREEN=1 可强制全屏；SCALE 可缩放窗口尺寸；PCFullscreen 参数不再强制全屏。
+# 主界面默认窗口化（不铺满屏幕，可看到下方平铺的盲区/日志画面）：
+#   FULLSCREEN=1 可强制全屏；PCFullscreen 参数不再强制全屏（SCALE 已在前面算好）。
 export FULLSCREEN="${FULLSCREEN:-0}"
-export SCALE="${SCALE:-0.75}"
 
 # 盲区画面默认保持真实左右方向；BLINDSPOT_MIRROR=1 可恢复电子后视镜镜像。
 export BLINDSPOT_MIRROR="${BLINDSPOT_MIRROR:-0}"
