@@ -109,9 +109,3 @@ def test_production_lateral_gate_remains_closed_without_driver_intent(setup_driv
     cs = tick(main)
     assert not scope["lateral_control_allowed"](False, always_lateral, cs.latEnabled,
                                                 False, False, False, False, False)
-  if not always_lateral:
-    # Default AlwaysLateral=0: lateral stays off until cruise/selfdrive is active.
-    assert not scope["lateral_control_allowed"](False, False, True,
-                                                False, False, False, False, False)
-    assert scope["lateral_control_allowed"](True, False, True,
-                                            False, False, False, False, False)

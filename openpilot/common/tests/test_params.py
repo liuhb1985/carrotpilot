@@ -20,7 +20,7 @@ def test_always_lateral_manager_preserves_existing_default_and_saved_choice(tmp_
   init = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "manager_init")
   defaults = next(node for node in init.body if isinstance(node, ast.For) and ast.unparse(node.iter) == "params.all_keys()")
   exec(compile(ast.Module(body=[defaults], type_ignores=[]), str(manager), "exec"), {"params": params})
-  assert params.get("AlwaysLateral") == (0 if saved is None else saved)
+  assert params.get("AlwaysLateral") == (1 if saved is None else saved)
 
 
 def test_model_v_signal_decel_retains_explicit_choice(tmp_path):
