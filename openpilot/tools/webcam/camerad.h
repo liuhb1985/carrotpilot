@@ -7,7 +7,8 @@
 
 class camerad {
 protected:
-  void camera_runner();
+  void camera_runner(VisionIpcServer &vipc_server, PubMaster &pm,
+                     int segment_sec, double max_storage_gb);
 
 public:
   void run();

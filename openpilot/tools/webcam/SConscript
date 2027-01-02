@@ -3,7 +3,7 @@ Import('env', 'arch', 'messaging', 'common', 'visionipc', 'ffmpeg_libs')
 # cameradu-compatible decode path: libyuv MJPGToNV12 + FFmpeg MJPEG recorder.
 # The venv libyuv wheel omits MJPGToNV12; the vendored static archive includes it.
 # Link the system libjpeg.so.8 (LIBJPEG_8.0) to match the vendored libyuv MJpegDecoder jmp_buf ABI.
-libs = [common, messaging, visionipc, "#third_party/libyuv/x86_64/lib/libyuv.a", "/lib/x86_64-linux-gnu/libjpeg.so"] + ffmpeg_libs
+libs = [common, messaging, visionipc, "#third_party/libyuv/x86_64/lib/libyuv.a", "/lib/x86_64-linux-gnu/libjpeg.so"] + ffmpeg_libs + ["swscale"]
 
 if arch == "x86_64":
   camera_obj = env.Object([ 'camera.cc', 'camerad.cc', 'dashcam_recorder.cc'])

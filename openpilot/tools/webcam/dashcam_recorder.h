@@ -12,22 +12,23 @@
 
 struct AVFrame;
 
+// Field order/semantics mirror the shipped binary's DashcamOverlayInfo (48 B).
 struct DashcamOverlayInfo {
+  bool valid = false;
   float v_ego = 0.0f;
   float a_ego = 0.0f;
+  int gear = 0;
+  float gas = 0.0f;
+  float brake = 0.0f;
+  bool gas_pressed = false;
+  bool brake_pressed = false;
   float steer_angle = 0.0f;
-  float lead_d_rel = 0.0f;
-  bool lead_valid = false;
-  float speed_limit = 0.0f;
-  bool brake = false;
-  bool throttle = false;
   bool left_blinker = false;
   bool right_blinker = false;
-  bool high_beam = false;
-  bool low_beam = false;
-  bool fog = false;
-  bool park = false;
-  bool ap = false;
+  bool cruise_enabled = false;
+  float cruise_speed = 0.0f;
+  bool lead_valid = false;
+  float lead_d_rel = 0.0f;
 };
 
 class DashcamRecorder {
@@ -55,8 +56,8 @@ private:
   int width = 0;
   int height = 0;
   int fps = 20;
-  int segment_sec = 60;
-  uint64_t max_storage_bytes = 16ULL * 1024ULL * 1024ULL * 1024ULL;
+  int segment_sec = 180;
+  uint64_t max_storage_bytes = 100ULL * 1024ULL * 1024ULL * 1024ULL;
   std::string output_dir;
 
   std::thread record_thread;
@@ -74,10 +75,11 @@ private:
   void* decode_pkt = nullptr;
   void* decode_frame = nullptr;
   void* overlay_frame = nullptr;
+  void* sws_to_yuvj = nullptr;
 
   std::string current_file;
-  int64_t frame_count = 0;
-  int64_t segment_frames = 0;
+  int64_t segment_start_time_ns = 0;
+  int64_t encode_pts = 0;
   bool first_frame_written = false;
 
   int write_err_count = 0;
@@ -108,16 +110,16 @@ private:
   void draw_string(uint8_t* y, int stride, int x, int y0, const std::string& text, uint8_t value);
   void draw_string_cn(uint8_t* y, int stride, int x, int y0, const std::string& text, uint8_t value);
   void draw_icon_bg(uint8_t* y, int stride, int x0, int y0, int w, int h, uint8_t value);
-  void icon_lead(AVFrame* avframe, int x, int y, bool present, float distance);
-  void icon_brake(AVFrame* avframe, int x, int y, float value);
-  void icon_throttle(AVFrame* avframe, int x, int y, float value);
-  void icon_steering(AVFrame* avframe, int x, int y, float value, bool active);
-  void icon_blinker_l(AVFrame* avframe, int x, int y, bool on);
-  void icon_blinker_r(AVFrame* avframe, int x, int y, bool on);
-  void icon_high_beam(AVFrame* avframe, int x, int y, bool on);
-  void icon_low_beam(AVFrame* avframe, int x, int y, bool on);
-  void icon_fog(AVFrame* avframe, int x, int y, bool on);
-  void icon_park(AVFrame* avframe, int x, int y, bool on);
-  void icon_speed_limit(AVFrame* avframe, int x, int y, bool on);
-  void icon_ap(AVFrame* avframe, int x, int y, bool on);
+  int icon_lead(AVFrame* avframe, int x, int y, bool present, float distance);
+  int icon_brake(AVFrame* avframe, int x, int y, float value);
+  int icon_throttle(AVFrame* avframe, int x, int y, float value);
+  int icon_steering(AVFrame* avframe, int x, int y, float value, bool active);
+  int icon_blinker_l(AVFrame* avframe, int x, int y, bool on);
+  int icon_blinker_r(AVFrame* avframe, int x, int y, bool on);
+  int icon_high_beam(AVFrame* avframe, int x, int y, bool on);
+  int icon_low_beam(AVFrame* avframe, int x, int y, bool on);
+  int icon_fog(AVFrame* avframe, int x, int y, bool on);
+  int icon_park(AVFrame* avframe, int x, int y, bool on);
+  int icon_speed_limit(AVFrame* avframe, int x, int y, bool on);
+  int icon_ap(AVFrame* avframe, int x, int y, bool on);
 };

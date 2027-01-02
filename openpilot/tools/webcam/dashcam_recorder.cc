@@ -5,14 +5,17 @@ extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
 #include <libavutil/dict.h>
+#include <libavutil/error.h>
 #include <libavutil/frame.h>
 #include <libavutil/imgutils.h>
 #include <libavutil/opt.h>
+#include <libswscale/swscale.h>
 }
 
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -47,6 +50,12 @@ bool ends_with_slash(const std::string& s) {
   return !s.empty() && (s.back() == '/' || s.back() == '\\');
 }
 
+std::string av_err_str(int err) {
+  char buf[AV_ERROR_MAX_STRING_SIZE] = {};
+  av_strerror(err, buf, sizeof(buf));
+  return std::string(buf);
+}
+
 }  // namespace
 
 DashcamRecorder::DashcamRecorder() = default;
@@ -62,33 +71,51 @@ bool DashcamRecorder::init(int width_, int height_, int fps_, int segment_sec_, 
   fps = fps_ > 0 ? fps_ : 20;
   segment_sec = segment_sec_ > 0 ? segment_sec_ : 180;
   first_frame_written = false;
+  encode_pts = 0;
+  segment_start_time_ns = 0;
 
   // Binary default output root is $HOME/视频/dashcam/ with /tmp as fallback.
   const char* home = std::getenv("HOME");
-  output_dir = std::string(home && home[0] != '\0' ? home : "/root") + "/视频/dashcam/";
+  output_dir = std::string(home && home[0] != '\0' ? home : "/tmp") + "/视频/dashcam/";
   if (!ends_with_slash(output_dir)) output_dir += "/";
 
   double storage_gb = max_storage_gb > 0.0 ? max_storage_gb : 100.0;
   max_storage_bytes = static_cast<uint64_t>(storage_gb * 1024.0 * 1024.0 * 1024.0);
 
-  try {
-    std::filesystem::create_directories(output_dir);
-  } catch (const std::exception&) {
+  if (system(("mkdir -p '" + output_dir + "'").c_str()) != 0) {
     output_dir = "/tmp/dashcam/";
-    try {
-      std::filesystem::create_directories(output_dir);
-    } catch (const std::exception& e) {
-      std::cerr << "[DASHCAM] Failed to create output dir: " << e.what() << std::endl;
+    if (system("mkdir -p '/tmp/dashcam/'") != 0) {
+      std::cerr << "[DASHCAM] Failed to create output dir: " << output_dir << std::endl;
       return false;
     }
   }
 
+  if (!init_decoder()) return false;
+  if (!init_encoder()) return false;
+
+  AVFrame* ov = av_frame_alloc();
+  if (!ov) {
+    std::cerr << "[DASHCAM] Failed to allocate overlay frame buffer" << std::endl;
+    return false;
+  }
+  ov->format = AV_PIX_FMT_YUV420P;
+  ov->width = width;
+  ov->height = height;
+  if (av_frame_get_buffer(ov, 32) < 0) {
+    std::cerr << "[DASHCAM] Failed to allocate overlay frame buffer" << std::endl;
+    av_frame_free(&ov);
+    return false;
+  }
+  overlay_frame = ov;
+
+  cleanup_old_files();
+
   running = true;
   record_thread = std::thread(&DashcamRecorder::record_thread_func, this);
   initialized = true;
-  std::cout << "[DASHCAM] Initialized: " << output_dir
-            << " fps=" << fps << " segment=" << segment_sec
-            << "s, max_storage=" << storage_gb << "GB (async mode)" << std::endl;
+  std::cout << "[DASHCAM] Initialized: " << width << "x" << height << "@" << fps
+            << "fps, segment=" << segment_sec << "s, max_storage=" << storage_gb
+            << "GB (async mode)" << std::endl;
   return true;
 }
 
@@ -98,10 +125,17 @@ void DashcamRecorder::close() {
   queue_cv.notify_all();
   if (record_thread.joinable()) record_thread.join();
   close_current_segment(true);
+  if (sws_to_yuvj) {
+    sws_freeContext(reinterpret_cast<SwsContext*>(sws_to_yuvj));
+    sws_to_yuvj = nullptr;
+  }
   if (decode_ctx) avcodec_free_context(reinterpret_cast<AVCodecContext**>(&decode_ctx));
   if (decode_pkt) av_packet_free(reinterpret_cast<AVPacket**>(&decode_pkt));
   if (decode_frame) av_frame_free(reinterpret_cast<AVFrame**>(&decode_frame));
   if (overlay_frame) av_frame_free(reinterpret_cast<AVFrame**>(&overlay_frame));
+  if (codec_ctx) avcodec_free_context(reinterpret_cast<AVCodecContext**>(&codec_ctx));
+  if (pkt) av_packet_free(reinterpret_cast<AVPacket**>(&pkt));
+  if (frame) av_frame_free(reinterpret_cast<AVFrame**>(&frame));
   initialized = false;
 }
 
@@ -121,10 +155,13 @@ void DashcamRecorder::write_frame(const uint8_t* mjpeg, size_t mjpeg_size,
 }
 
 std::string DashcamRecorder::generate_filename(uint64_t timestamp) const {
-  (void)timestamp;
-  auto now = std::chrono::system_clock::now();
-  std::time_t tt = std::chrono::system_clock::to_time_t(now);
-  std::tm* tm = std::localtime(&tt);
+  // Binary derives the directory/file name from the frame's wall-clock
+  // timestamp, not from the moment the encoder happens to open the segment.
+  std::time_t tt = static_cast<std::time_t>(timestamp / 1000000000ULL);
+  std::tm tm_buf = {};
+  localtime_r(&tt, &tm_buf);
+  std::tm* tm = &tm_buf;
+
   char day[32];
   std::strftime(day, sizeof(day), "%Y-%m-%d", tm);
   std::filesystem::path dir = std::filesystem::path(output_dir) / day;
@@ -157,10 +194,8 @@ bool DashcamRecorder::init_decoder() {
     std::cerr << "[DASHCAM] Failed to open MJPEG decoder" << std::endl;
     return false;
   }
-  ctx->codec_type = AVMEDIA_TYPE_VIDEO;
   ctx->width = width;
   ctx->height = height;
-  ctx->pix_fmt = AV_PIX_FMT_YUVJ420P;
   if (avcodec_open2(ctx, codec, nullptr) < 0) {
     std::cerr << "[DASHCAM] Failed to open MJPEG decoder" << std::endl;
     avcodec_free_context(&ctx);
@@ -170,21 +205,57 @@ bool DashcamRecorder::init_decoder() {
   decode_ctx = ctx;
   decode_pkt = av_packet_alloc();
   decode_frame = av_frame_alloc();
-  overlay_frame = av_frame_alloc();
   return true;
 }
 
 bool DashcamRecorder::init_encoder() {
-  AVFormatContext* fmt = nullptr;
-  if (avformat_alloc_output_context2(&fmt, nullptr, "mp4", current_file.c_str()) < 0) {
-    std::cerr << "[DASHCAM] Failed to alloc output context" << std::endl;
-    return false;
-  }
+  if (codec_ctx != nullptr) return true;
 
   const AVCodec* codec = avcodec_find_encoder(AV_CODEC_ID_MJPEG);
   if (!codec) {
     std::cerr << "[DASHCAM] MJPEG encoder not found" << std::endl;
-    avformat_free_context(fmt);
+    return false;
+  }
+
+  AVCodecContext* ctx = avcodec_alloc_context3(codec);
+  if (!ctx) {
+    std::cerr << "[DASHCAM] Failed to allocate MJPEG encoder" << std::endl;
+    return false;
+  }
+
+  ctx->width = width;
+  ctx->height = height;
+  ctx->time_base = AVRational{1, fps};
+  ctx->framerate = AVRational{fps, 1};
+  ctx->pix_fmt = AV_PIX_FMT_YUV420P;
+  ctx->color_range = AVCOL_RANGE_JPEG;
+  ctx->gop_size = fps;
+
+  AVDictionary* opts = nullptr;
+  av_dict_set(&opts, "q:v", "3", 0);
+  int rc = avcodec_open2(ctx, codec, &opts);
+  av_dict_free(&opts);
+  if (rc < 0) {
+    std::cerr << "[DASHCAM] Failed to open MJPEG encoder" << std::endl;
+    avcodec_free_context(&ctx);
+    return false;
+  }
+
+  codec_ctx = ctx;
+  pkt = av_packet_alloc();
+  frame = av_frame_alloc();
+  return true;
+}
+
+bool DashcamRecorder::open_new_segment(uint64_t timestamp) {
+  close_current_segment(false);
+  current_file = generate_filename(timestamp);
+  if (!init_encoder()) return false;
+
+  AVFormatContext* fmt = nullptr;
+  AVCodecContext* ctx = reinterpret_cast<AVCodecContext*>(codec_ctx);
+  if (avformat_alloc_output_context2(&fmt, nullptr, "mp4", current_file.c_str()) < 0) {
+    std::cerr << "[DASHCAM] Failed to alloc output context" << std::endl;
     return false;
   }
 
@@ -195,34 +266,8 @@ bool DashcamRecorder::init_encoder() {
     return false;
   }
 
-  AVCodecContext* ctx = avcodec_alloc_context3(codec);
-  if (!ctx) {
-    std::cerr << "[DASHCAM] Failed to allocate MJPEG encoder" << std::endl;
-    avformat_free_context(fmt);
-    return false;
-  }
-
-  ctx->width = width;
-  ctx->height = height;
-  ctx->time_base = AVRational{1, fps};
-  ctx->framerate = AVRational{fps, 1};
-  ctx->pix_fmt = AV_PIX_FMT_YUVJ420P;
-  ctx->gop_size = fps;
-
-  AVDictionary* opts = nullptr;
-  av_dict_set(&opts, "q:v", "3", 0);
-  int rc = avcodec_open2(ctx, codec, &opts);
-  av_dict_free(&opts);
-  if (rc < 0) {
-    std::cerr << "[DASHCAM] Failed to open MJPEG encoder" << std::endl;
-    avcodec_free_context(&ctx);
-    avformat_free_context(fmt);
-    return false;
-  }
-
   if (avcodec_parameters_from_context(st->codecpar, ctx) < 0) {
     std::cerr << "[DASHCAM] Failed to copy codec parameters" << std::endl;
-    avcodec_free_context(&ctx);
     avformat_free_context(fmt);
     return false;
   }
@@ -232,13 +277,12 @@ bool DashcamRecorder::init_encoder() {
 
   if (avio_open(&fmt->pb, current_file.c_str(), AVIO_FLAG_WRITE) < 0) {
     std::cerr << "[DASHCAM] Failed to open file: " << current_file << std::endl;
-    avcodec_free_context(&ctx);
     avformat_free_context(fmt);
     return false;
   }
 
-  // Fragmented MP4 so a recording that is cut off by power loss or a crash is
-  // still playable (matches the shipped binary's muxer flags).
+  // Fragmented MP4 so a recording cut off by power loss or a crash is still
+  // playable (matches the shipped binary's muxer flags).
   AVDictionary* mux_opts = nullptr;
   av_dict_set(&mux_opts, "movflags", "frag_keyframe+empty_moov+default_base_moof", 0);
   int wr = avformat_write_header(fmt, &mux_opts);
@@ -246,28 +290,15 @@ bool DashcamRecorder::init_encoder() {
   if (wr < 0) {
     std::cerr << "[DASHCAM] Failed to write header" << std::endl;
     avio_closep(&fmt->pb);
-    avcodec_free_context(&ctx);
     avformat_free_context(fmt);
     return false;
   }
 
   fmt_ctx = fmt;
-  codec_ctx = ctx;
   stream = st;
-  pkt = av_packet_alloc();
-  frame = av_frame_alloc();
-  frame_count = 0;
-  segment_frames = 0;
-  return true;
-}
-
-bool DashcamRecorder::open_new_segment(uint64_t timestamp) {
-  close_current_segment(false);
-  current_file = generate_filename(timestamp);
-  if (!init_encoder()) return false;
-
+  encode_pts = 0;
+  segment_start_time_ns = static_cast<int64_t>(timestamp);
   std::cout << "[DASHCAM] New segment: " << current_file << std::endl;
-  cleanup_old_files();
   return true;
 }
 
@@ -284,7 +315,7 @@ void DashcamRecorder::close_current_segment(bool final) {
         while (avcodec_receive_packet(ctx, packet) == 0) {
           av_packet_rescale_ts(packet, ctx->time_base, st->time_base);
           packet->stream_index = st->index;
-          av_interleaved_write_frame(fmt, packet);
+          av_write_frame(fmt, packet);
           av_packet_unref(packet);
         }
       }
@@ -295,18 +326,6 @@ void DashcamRecorder::close_current_segment(bool final) {
     avformat_free_context(fmt);
     fmt_ctx = nullptr;
     stream = nullptr;
-    if (!final && !current_file.empty()) {
-      std::cout << "[DASHCAM] Segment closed: " << current_file << std::endl;
-    }
-  }
-  if (codec_ctx) {
-    avcodec_free_context(reinterpret_cast<AVCodecContext**>(&codec_ctx));
-  }
-  if (pkt) {
-    av_packet_free(reinterpret_cast<AVPacket**>(&pkt));
-  }
-  if (frame) {
-    av_frame_free(reinterpret_cast<AVFrame**>(&frame));
   }
   if (final) current_file.clear();
 }
@@ -329,7 +348,12 @@ void DashcamRecorder::record_thread_func() {
 
 void DashcamRecorder::process_frame(const FrameData& data) {
   if (width <= 0 || height <= 0) return;
-  if (!fmt_ctx && !open_new_segment(data.timestamp)) return;
+  const uint64_t seg_ns = static_cast<uint64_t>(segment_sec) * 1000000000ULL;
+  if (fmt_ctx == nullptr || data.timestamp - static_cast<uint64_t>(segment_start_time_ns) >= seg_ns) {
+    close_current_segment(false);
+    cleanup_old_files();
+    if (!open_new_segment(data.timestamp)) return;
+  }
   if (!init_decoder()) return;
 
   AVCodecContext* ctx = reinterpret_cast<AVCodecContext*>(codec_ctx);
@@ -345,44 +369,65 @@ void DashcamRecorder::process_frame(const FrameData& data) {
   if (av_new_packet(dpkt, static_cast<int>(data.mjpeg.size())) < 0) return;
   std::memcpy(dpkt->data, data.mjpeg.data(), data.mjpeg.size());
 
-  if (avcodec_send_packet(dctx, dpkt) < 0) {
-    decode_send_err_count++;
-    std::cerr << "[DASHCAM] avcodec_send_packet failed: " << decode_send_err_count << std::endl;
-    av_packet_unref(dpkt);
-    return;
-  }
+  int ret = avcodec_send_packet(dctx, dpkt);
   av_packet_unref(dpkt);
-
-  int ret = avcodec_receive_frame(dctx, decoded);
   if (ret < 0) {
-    decode_recv_err_count++;
-    std::cerr << "[DASHCAM] avcodec_receive_frame failed: " << ret << std::endl;
+    decode_send_err_count++;
+    if (decode_send_err_count <= 3) {
+      std::cerr << "[DASHCAM] avcodec_send_packet failed: " << ret
+                << " (size=" << data.mjpeg.size() << ")" << std::endl;
+    }
     return;
   }
 
-  overlay->format = decoded->format;
-  overlay->width = width;
-  overlay->height = height;
-  if (overlay->data[0] == nullptr) {
-    if (av_frame_get_buffer(overlay, 32) < 0) {
-      std::cerr << "[DASHCAM] Failed to allocate overlay frame buffer" << std::endl;
+  ret = avcodec_receive_frame(dctx, decoded);
+  if (ret < 0) {
+    if (ret != AVERROR(EAGAIN)) {
+      decode_recv_err_count++;
+      if (decode_recv_err_count <= 3) {
+        std::cerr << "[DASHCAM] avcodec_receive_frame failed: " << ret << std::endl;
+      }
+    }
+    return;
+  }
+
+  // sws_scale YUVJ420P/YUV420P -> full-range YUV420P overlay frame, matching
+  // the shipped binary (critical when the camera negotiates a different
+  // resolution or full-range MJPEG).
+  if (sws_to_yuvj == nullptr) {
+    AVPixelFormat src_fmt = (decoded->format == AV_PIX_FMT_YUVJ420P)
+      ? AV_PIX_FMT_YUV420P : static_cast<AVPixelFormat>(decoded->format);
+    SwsContext* sws = sws_getContext(decoded->width, decoded->height, src_fmt,
+                                     width, height, AV_PIX_FMT_YUV420P,
+                                     SWS_BILINEAR, nullptr, nullptr, nullptr);
+    if (sws == nullptr) {
+      std::cerr << "[DASHCAM] Failed to allocate sws context" << std::endl;
       return;
     }
-  } else if (av_frame_make_writable(overlay) < 0) {
-    std::cerr << "[DASHCAM] Failed to allocate overlay frame buffer" << std::endl;
-    return;
+    int src_range = (decoded->format == AV_PIX_FMT_YUVJ420P) ? 1 : 0;
+    sws_setColorspaceDetails(sws, sws_getCoefficients(SWS_CS_DEFAULT), src_range,
+                             sws_getCoefficients(SWS_CS_DEFAULT), 1,
+                             0, 1 << 16, 1 << 16);
+    sws_to_yuvj = sws;
   }
-  if (av_frame_copy(overlay, decoded) < 0) return;
-  av_frame_copy_props(overlay, decoded);
+
+  sws_scale(reinterpret_cast<SwsContext*>(sws_to_yuvj),
+            decoded->data, decoded->linesize, 0, decoded->height,
+            overlay->data, overlay->linesize);
 
   overlay_timestamp(overlay, data.timestamp);
-  overlay_vehicle_state(overlay, data.info);
+  if (data.info.valid) {
+    overlay_vehicle_state(overlay, data.info);
+  }
 
-  overlay->pts = frame_count++;
-
-  if (avcodec_send_frame(ctx, overlay) < 0) {
+  overlay->pts = encode_pts;
+  ret = avcodec_send_frame(ctx, overlay);
+  if (ret < 0) {
     encode_send_err_count++;
-    std::cerr << "[DASHCAM] avcodec_send_frame failed: " << encode_send_err_count << std::endl;
+    if (encode_send_err_count <= 20) {
+      std::cerr << "[DASHCAM] avcodec_send_frame failed: " << ret
+                << " (" << av_err_str(ret) << ") pts=" << encode_pts << std::endl;
+    }
     return;
   }
 
@@ -392,26 +437,31 @@ void DashcamRecorder::process_frame(const FrameData& data) {
     if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF) break;
     if (ret < 0) {
       encode_recv_err_count++;
-      std::cerr << "[DASHCAM] avcodec_receive_packet failed: " << ret << std::endl;
+      if (encode_recv_err_count <= 3) {
+        std::cerr << "[DASHCAM] avcodec_receive_packet failed: " << ret << std::endl;
+      }
       break;
     }
     av_packet_rescale_ts(packet, ctx->time_base, st->time_base);
     packet->stream_index = st->index;
-    int wr = av_interleaved_write_frame(reinterpret_cast<AVFormatContext*>(fmt_ctx), packet);
+    int wr = av_write_frame(reinterpret_cast<AVFormatContext*>(fmt_ctx), packet);
+    av_packet_unref(packet);
     if (wr < 0) {
       write_err_count++;
-      std::cerr << "[DASHCAM] av_write_frame failed: " << wr << std::endl;
+      if (write_err_count <= 3) {
+        std::cerr << "[DASHCAM] av_write_frame failed: " << wr << std::endl;
+      }
     }
   }
-
-  if (!first_frame_written) {
-    first_frame_written = true;
-    std::cout << "[DASHCAM] First frame written OK (" << current_file << ")" << std::endl;
+  AVFormatContext* fmt = reinterpret_cast<AVFormatContext*>(fmt_ctx);
+  if (fmt && fmt->pb) {
+    avio_flush(fmt->pb);
   }
 
-  if (++segment_frames >= fps * segment_sec) {
-    close_current_segment(false);
-    open_new_segment(data.timestamp);
+  encode_pts++;
+  if (encode_pts == 1 && !first_frame_written) {
+    first_frame_written = true;
+    std::cout << "[DASHCAM] First frame written OK (" << width << "x" << height << ")" << std::endl;
   }
 }
 
@@ -455,10 +505,10 @@ void DashcamRecorder::cleanup_old_files() {
 
   for (const auto& f : files) {
     if (total <= max_storage_bytes) break;
-    if (std::remove(f.path.c_str()) == 0) {
+    if (unlink(f.path.c_str()) == 0) {
       total -= f.size;
       std::cout << "[DASHCAM] Deleted old file: " << f.path
-                << " (size=" << (f.size / (1024ULL * 1024ULL)) << " MB)" << std::endl;
+                << " (" << (f.size / (1024ULL * 1024ULL)) << "MB)" << std::endl;
     }
   }
   std::cout << "[DASHCAM] Cleanup done, storage now: "
@@ -478,6 +528,7 @@ void DashcamRecorder::draw_rect(uint8_t* y, int stride, int x0, int y0, int x1, 
   x1 = std::max(0, std::min(width - 1, x1));
   y0 = std::max(0, std::min(height - 1, y0));
   y1 = std::max(0, std::min(height - 1, y1));
+  if (x0 > x1 || y0 > y1) return;
   for (int yy = y0; yy <= y1; ++yy) {
     std::memset(y + yy * stride + x0, value, x1 - x0 + 1);
   }
@@ -593,96 +644,177 @@ void DashcamRecorder::draw_icon_bg(uint8_t* y, int stride, int x0, int y0, int w
 void DashcamRecorder::overlay_timestamp(AVFrame* avframe, uint64_t timestamp) {
   uint8_t* y = avframe->data[0];
   int stride = avframe->linesize[0];
-  auto now = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
-  std::tm* tm = std::localtime(&now);
-  char text[64];
-  std::snprintf(text, sizeof(text), "%04d-%02d-%02d %02d:%02d:%02d.%03llu",
-                tm->tm_year + 1900, tm->tm_mon + 1, tm->tm_mday,
-                tm->tm_hour, tm->tm_min, tm->tm_sec,
+  std::time_t tt = static_cast<std::time_t>(timestamp / 1000000000ULL);
+  std::tm tm_buf = {};
+  localtime_r(&tt, &tm_buf);
+  char base[32];
+  std::strftime(base, sizeof(base), "%Y-%m-%d %H:%M:%S", &tm_buf);
+  char text[48];
+  std::snprintf(text, sizeof(text), "%s.%03llu", base,
                 static_cast<unsigned long long>((timestamp / 1000000ULL) % 1000ULL));
-  draw_rect(y, stride, 4, 4, 8 + static_cast<int>(std::strlen(text)) * 6, 14, 16);
+  const int len = static_cast<int>(std::strlen(text));
+  draw_rect(y, stride, 4, 4, 10 + len * 6, 14, 16);
   draw_string(y, stride, 6, 6, text, 235);
 }
 
-void DashcamRecorder::icon_lead(AVFrame* f, int x, int y, bool present, float distance) {
+int DashcamRecorder::icon_lead(AVFrame* f, int x, int y, bool present, float distance) {
   uint8_t* p = f->data[0];
   int s = f->linesize[0];
-  draw_icon_bg(p, s, x, y, 20, 20, 80);
-  if (present) draw_circle(p, s, x + 10, y + 10, 6, 235);
-  draw_string(p, s, x + 24, y + 6, "LD", 235);
-  (void)distance;
-}
-
-void DashcamRecorder::icon_brake(AVFrame* f, int x, int y, float value) {
-  draw_bar(f->data[0], f->linesize[0], x, y, 28, 6, value, 235, 60);
-}
-
-void DashcamRecorder::icon_throttle(AVFrame* f, int x, int y, float value) {
-  draw_bar(f->data[0], f->linesize[0], x, y, 28, 6, value, 200, 60);
-}
-
-void DashcamRecorder::icon_steering(AVFrame* f, int x, int y, float value, bool active) {
-  uint8_t* p = f->data[0];
-  int s = f->linesize[0];
-  draw_icon_bg(p, s, x, y, 22, 22, active ? 235 : 80);
-  draw_circle(p, s, x + 11, y + 11, 7, active ? 235 : 100);
-  draw_line(p, s, x + 11, y + 4, x + 11 + static_cast<int>(value * 8), y + 18, 235);
-}
-
-void DashcamRecorder::icon_blinker_l(AVFrame* f, int x, int y, bool on) {
-  if (on) draw_rect(f->data[0], f->linesize[0], x, y, x + 12, y + 8, 235);
-}
-
-void DashcamRecorder::icon_blinker_r(AVFrame* f, int x, int y, bool on) {
-  if (on) draw_rect(f->data[0], f->linesize[0], x, y, x + 12, y + 8, 235);
-}
-
-void DashcamRecorder::icon_high_beam(AVFrame* f, int x, int y, bool on) {
-  if (on) draw_circle(f->data[0], f->linesize[0], x + 6, y + 6, 5, 235);
-}
-
-void DashcamRecorder::icon_low_beam(AVFrame* f, int x, int y, bool on) {
-  if (on) draw_rect(f->data[0], f->linesize[0], x, y + 4, x + 14, y + 8, 200);
-}
-
-void DashcamRecorder::icon_fog(AVFrame* f, int x, int y, bool on) {
-  if (on) draw_line(f->data[0], f->linesize[0], x, y + 6, x + 16, y + 6, 200);
-}
-
-void DashcamRecorder::icon_park(AVFrame* f, int x, int y, bool on) {
-  if (on) draw_string(f->data[0], f->linesize[0], x, y, "P", 235);
-}
-
-void DashcamRecorder::icon_speed_limit(AVFrame* f, int x, int y, bool on) {
-  if (on) {
-    draw_circle(f->data[0], f->linesize[0], x + 9, y + 9, 8, 235);
-    draw_string(f->data[0], f->linesize[0], x + 4, y + 5, "SL", 16);
+  draw_icon_bg(p, s, x, y, 48, 48, 30);
+  if (present) {
+    draw_circle(p, s, x + 16, y + 16, 8, 235);
+    char buf[16];
+    std::snprintf(buf, sizeof(buf), "%.0f", distance);
+    draw_string(p, s, x + 6, y + 30, buf, 235);
   }
+  draw_string(p, s, x + 28, y + 6, "LD", 235);
+  return x + 48;
 }
 
-void DashcamRecorder::icon_ap(AVFrame* f, int x, int y, bool on) {
-  if (on) draw_string(f->data[0], f->linesize[0], x, y, "AP", 235);
+int DashcamRecorder::icon_brake(AVFrame* f, int x, int y, float value) {
+  uint8_t* p = f->data[0];
+  int s = f->linesize[0];
+  draw_icon_bg(p, s, x, y, 48, 48, 30);
+  draw_bar(p, s, x + 8, y + 18, 32, 12,
+           std::max(0.0f, std::min(1.0f, value)), 235, 80);
+  return x + 48;
+}
+
+int DashcamRecorder::icon_throttle(AVFrame* f, int x, int y, float value) {
+  uint8_t* p = f->data[0];
+  int s = f->linesize[0];
+  draw_icon_bg(p, s, x, y, 48, 48, 30);
+  draw_bar(p, s, x + 8, y + 18, 32, 12,
+           std::max(0.0f, std::min(1.0f, value)), 200, 80);
+  return x + 48;
+}
+
+int DashcamRecorder::icon_steering(AVFrame* f, int x, int y, float value, bool active) {
+  uint8_t* p = f->data[0];
+  int s = f->linesize[0];
+  draw_icon_bg(p, s, x, y, 48, 48, active ? 235 : 30);
+  draw_circle(p, s, x + 24, y + 24, 14, active ? 235 : 100);
+  const float norm = std::max(-1.0f, std::min(1.0f, value / 300.0f));
+  draw_line(p, s, x + 24, y + 12, x + 24 + static_cast<int>(norm * 18), y + 36, 235);
+  return x + 48;
+}
+
+int DashcamRecorder::icon_blinker_l(AVFrame* f, int x, int y, bool on) {
+  uint8_t* p = f->data[0];
+  int s = f->linesize[0];
+  draw_icon_bg(p, s, x, y, 48, 48, 30);
+  if (on) draw_line(p, s, x + 28, y + 12, x + 16, y + 24, 235), draw_line(p, s, x + 16, y + 24, x + 28, y + 36, 235);
+  return x + 48;
+}
+
+int DashcamRecorder::icon_blinker_r(AVFrame* f, int x, int y, bool on) {
+  uint8_t* p = f->data[0];
+  int s = f->linesize[0];
+  draw_icon_bg(p, s, x, y, 48, 48, 30);
+  if (on) draw_line(p, s, x + 20, y + 12, x + 32, y + 24, 235), draw_line(p, s, x + 32, y + 24, x + 20, y + 36, 235);
+  return x + 48;
+}
+
+int DashcamRecorder::icon_high_beam(AVFrame* f, int x, int y, bool on) {
+  uint8_t* p = f->data[0];
+  int s = f->linesize[0];
+  draw_icon_bg(p, s, x, y, 48, 48, 30);
+  if (on) draw_disc(p, s, x + 24, y + 24, 8, 235);
+  return x + 48;
+}
+
+int DashcamRecorder::icon_low_beam(AVFrame* f, int x, int y, bool on) {
+  uint8_t* p = f->data[0];
+  int s = f->linesize[0];
+  draw_icon_bg(p, s, x, y, 48, 48, 30);
+  if (on) draw_rect(p, s, x + 14, y + 20, x + 34, y + 28, 200);
+  return x + 48;
+}
+
+int DashcamRecorder::icon_fog(AVFrame* f, int x, int y, bool on) {
+  uint8_t* p = f->data[0];
+  int s = f->linesize[0];
+  draw_icon_bg(p, s, x, y, 48, 48, 30);
+  if (on) draw_line(p, s, x + 12, y + 24, x + 36, y + 24, 200);
+  return x + 48;
+}
+
+int DashcamRecorder::icon_park(AVFrame* f, int x, int y, bool on) {
+  uint8_t* p = f->data[0];
+  int s = f->linesize[0];
+  draw_icon_bg(p, s, x, y, 48, 48, 30);
+  if (on) draw_string(p, s, x + 21, y + 20, "P", 235);
+  return x + 48;
+}
+
+int DashcamRecorder::icon_speed_limit(AVFrame* f, int x, int y, bool on) {
+  uint8_t* p = f->data[0];
+  int s = f->linesize[0];
+  draw_icon_bg(p, s, x, y, 48, 48, 30);
+  if (on) {
+    draw_circle(p, s, x + 24, y + 24, 16, 235);
+    draw_string(p, s, x + 12, y + 21, "LIM", 16);
+  }
+  return x + 48;
+}
+
+int DashcamRecorder::icon_ap(AVFrame* f, int x, int y, bool on) {
+  uint8_t* p = f->data[0];
+  int s = f->linesize[0];
+  draw_icon_bg(p, s, x, y, 48, 48, 30);
+  draw_string(p, s, x + 12, y + 20, "AP", on ? 235 : 80);
+  return x + 48;
 }
 
 void DashcamRecorder::overlay_vehicle_state(AVFrame* f, const DashcamOverlayInfo& info) {
-  const int y0 = height - 46;
-  icon_lead(f, 8, y0, info.lead_valid, info.lead_d_rel);
-  icon_brake(f, 60, y0 + 4, info.brake ? 1.0f : 0.0f);
-  icon_throttle(f, 60, y0 + 14, info.throttle ? 1.0f : 0.0f);
-  icon_steering(f, 104, y0, info.steer_angle, std::fabs(info.steer_angle) > 0.01f);
-  icon_blinker_l(f, 142, y0, info.left_blinker);
-  icon_blinker_r(f, 158, y0, info.right_blinker);
-  icon_high_beam(f, 180, y0, info.high_beam);
-  icon_low_beam(f, 200, y0, info.low_beam);
-  icon_fog(f, 224, y0, info.fog);
-  icon_park(f, 248, y0, info.park);
-  icon_speed_limit(f, 266, y0, info.speed_limit > 0.0f);
-  icon_ap(f, 296, y0, info.ap);
-
   uint8_t* p = f->data[0];
   const int stride = f->linesize[0];
-  draw_string_cn(p, stride, 58, y0 + 22, "油门", info.throttle ? 235 : 80);
-  draw_string_cn(p, stride, 102, y0 + 22, "刹车", info.brake ? 235 : 80);
-  draw_string_cn(p, stride, 140, y0 + 22, "左", info.left_blinker ? 235 : 80);
-  draw_string_cn(p, stride, 156, y0 + 22, "右", info.right_blinker ? 235 : 80);
+  const int speed_kmh = static_cast<int>(3.6f * info.v_ego + 0.5f);
+
+  // Speed (right aligned) + KM/H label
+  char speed_text[16];
+  std::snprintf(speed_text, sizeof(speed_text), "%d", speed_kmh);
+  const int speed_len = static_cast<int>(std::strlen(speed_text));
+  const int speed_x = width - 16 - speed_len * 6;
+  draw_rect(p, stride, speed_x - 4, 4, width - 4, 18, 32);
+  draw_string(p, stride, speed_x, 8, speed_text, 235);
+  draw_string(p, stride, width - 70, 64, "KM/H", 235);
+
+  // Cruise SET speed or speed-limit warning icon
+  if (info.cruise_enabled) {
+    char set_text[24];
+    std::snprintf(set_text, sizeof(set_text), "SET %d",
+                  static_cast<int>(3.6f * info.cruise_speed + 0.5f));
+    const int set_len = static_cast<int>(std::strlen(set_text));
+    const int set_x = width - 16 - set_len * 6;
+    draw_rect(p, stride, set_x - 4, 84, width - 4, 96, 32);
+    draw_string(p, stride, set_x, 88, set_text, 235);
+  } else {
+    icon_speed_limit(f, width - 64, 104, speed_kmh > 100);
+  }
+
+  // Gear box
+  const int y0 = height - 80;
+  draw_icon_bg(p, stride, 32, y0, 64, 64, 24);
+  char gear_char = '-';
+  if (info.gear >= 1 && info.gear <= 9) {
+    static const char kGears[] = "PDNRSLBEM";
+    gear_char = kGears[info.gear - 1];
+  }
+  draw_string(p, stride, 60, y0 + 26, std::string(1, gear_char), 235);
+
+  // Status icon row
+  int x = 112;
+  x = icon_ap(f, x, y0, info.cruise_enabled);
+  x = icon_throttle(f, x, y0, info.gas);
+  x = icon_brake(f, x, y0, info.brake);
+  x = icon_steering(f, x, y0, info.steer_angle, std::fabs(info.steer_angle) > 0.01f);
+  x = icon_lead(f, x, y0, info.lead_valid, info.lead_d_rel);
+  x = icon_park(f, x, y0, speed_kmh == 0 && info.brake_pressed);
+  x = icon_high_beam(f, x, y0, false);
+  x = icon_low_beam(f, x, y0, true);
+  x = icon_fog(f, x, y0, false);
+  x = icon_blinker_l(f, x, y0, info.left_blinker);
+  x = icon_blinker_r(f, x, y0, info.right_blinker);
+  (void)x;
 }
