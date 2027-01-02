@@ -10,6 +10,7 @@ extern "C" {
 #include <libavutil/dict.h>
 #include <immintrin.h>
 #include <cstdlib>
+#include <ctime>
 
 #include "common/params.h"
 
@@ -69,7 +70,7 @@ bool camera::consume_frame(FrameSlot& out) {
 camera::camera(const char* device, const char* type, int width, int height, int fps, const std::string& output_prefix)
       : m_device(device), m_type(type), m_width(width), m_height(height),
       m_actual_width(width), m_actual_height(height),
-      m_fps(fps), m_output_prefix(output_prefix), m_frame_sof(0), m_frame_eof(0),
+      m_fps(fps), m_fd(-1), m_output_prefix(output_prefix), m_frame_sof(0), m_frame_eof(0),
       m_current_exposure(0) {
 
     // Binary keeps the mmap buffer count in CameraUSB::m_buf_count; expose it
@@ -171,13 +172,13 @@ bool camera::set_camera_format(int fd, int width, int height, uint32_t pixel_for
     if (actual_pixelformat != pixel_format) {
         char fourcc[5] = {};
         memcpy(fourcc, &actual_pixelformat, 4);
-        std::cerr << "[CAMERA] Device does not support MJPEG! Got: " << fourcc << std::endl;
+        std::cerr << "[CAMERA] Device does not support MJPEG! Got: " << fourcc
+                  << " (requested MJPEG). MJPGToNV12 decode will fail." << std::endl;
         return false;
     }
-    if (m_actual_width != static_cast<uint32_t>(width) ||
-        m_actual_height != static_cast<uint32_t>(height)) {
-        std::cout << "[CAMERA] Resolution adjusted: " << m_actual_width
-                  << "x" << m_actual_height << std::endl;
+    if (m_actual_width != width || m_actual_height != height) {
+        std::cout << "[CAMERA] Resolution adjusted: " << width << "x" << height
+                  << " -> " << m_actual_width << "x" << m_actual_height << std::endl;
         // decode 使用 m_width/m_height，必须与 V4L2 协商结果一致
         m_width = m_actual_width;
         m_height = m_actual_height;
@@ -190,22 +191,26 @@ bool camera::set_frame_rate(int fd, int fps) {
     v4l2_streamparm parm = {};
     parm.type = m_v4l2_buf_type;
     if (ioctl(fd, VIDIOC_G_PARM, &parm) == -1) {
-        std::cerr << "Failed to get param" << std::endl;
-        return false;
+        std::cerr << "[CAMERA] VIDIOC_G_PARM failed: " << strerror(errno)
+                  << ", using default framerate" << std::endl;
+        return true;
     }
     if (!(parm.parm.capture.capability & V4L2_CAP_TIMEPERFRAME)) {
-        std::cerr << "Failed to set fps" << std::endl;
-        return false;
+        return true;
     }
     parm.parm.capture.timeperframe.numerator = 1;
     parm.parm.capture.timeperframe.denominator = fps;
     if (ioctl(fd, VIDIOC_S_PARM, &parm) == -1) {
-        std::cerr << "[CAMERA] VIDIOC_S_PARM failed: " << strerror(errno) << std::endl;
-        return false;
+        std::cerr << "[CAMERA] VIDIOC_S_PARM failed: " << strerror(errno)
+                  << ", using default framerate" << std::endl;
+        return true;
     }
     if (ioctl(fd, VIDIOC_G_PARM, &parm) != -1) {
-        int set_fps = parm.parm.capture.timeperframe.denominator / parm.parm.capture.timeperframe.numerator;
-        std::cout << "[CAMERA] Framerate: " << set_fps << std::endl;
+        const int numerator = parm.parm.capture.timeperframe.numerator;
+        const int denominator = parm.parm.capture.timeperframe.denominator;
+        const int set_fps = numerator > 0 ? denominator / numerator : fps;
+        std::cout << "[CAMERA] Framerate: " << set_fps
+                  << " FPS (requested: " << fps << ")" << std::endl;
     }
 
     return true;
@@ -422,23 +427,22 @@ bool camera::read_frame(std::vector<void*>& buffers, std::vector<size_t>& buffer
 // reading loop from camera
 void camera::reading_loop(int fd) {
     (void)fd;
-    auto start = nanos_since_boot();
-    int count_empty = 0;
     int consecutive_failures = 0;
-    std::cout << "[INFO] Starting reading_loop for " << m_type << std::endl;
+    std::cout << "[READING-LOOP] Started for " << m_width << "x" << m_height
+              << " (" << m_device << ")" << std::endl;
 
-    m_yuv_data.resize(static_cast<size_t>(m_width) * m_height * 3 / 2);
     std::vector<uint8_t> nv12_data;
-    nv12_data.resize(static_cast<size_t>(m_width) * m_height * 3 / 2);
 
     auto reinitialize = [&]() -> bool {
-        std::cerr << "[READING-LOOP] Too many failures, reinitializing " << m_type << std::endl;
+        std::cerr << "[READING-LOOP] Too many failures, reinitializing " << m_device << std::endl;
         close_camera();
-        if (!init_cam()) {
-            std::cerr << "[READING-LOOP] Reinitialization failed for " << m_type << std::endl;
+        usleep(200000);
+        if (!init_cam() || !stream_on()) {
+            std::cerr << "[READING-LOOP] Reinitialization failed for " << m_device << std::endl;
+            close_camera();
             return false;
         }
-        std::cout << "[READING-LOOP] Reinitialized successfully " << m_type << std::endl;
+        std::cout << "[READING-LOOP] Reinitialized " << m_device << " successfully" << std::endl;
         return true;
     };
 
@@ -447,23 +451,29 @@ void camera::reading_loop(int fd) {
         size_t mjpeg_size = 0;
 
         if (!read_frame(m_buffers, m_buffer_sizes, mjpeg_data, mjpeg_size)) {
-            if (++consecutive_failures > 30 && !reinitialize()) {
-                exit(-2);
+            if (++consecutive_failures > 30) {
+                if (reinitialize()) {
+                    consecutive_failures = 0;
+                } else {
+                    usleep(500000);
+                }
             }
             continue;
         }
 
         auto frame_sof = nanos_since_boot();
         if (!decode_mjpeg_to_nv12(mjpeg_data, mjpeg_size, nv12_data, m_width, m_height)) {
-            std::cerr << "[READING-LOOP] Decode failed for " << m_type
-                      << " count_empty=" << ++count_empty
-                      << " mjpeg_size=" << mjpeg_size << std::endl;
-            if (++consecutive_failures > 30 && !reinitialize()) {
-                exit(-2);
+            std::cerr << "[READING-LOOP] Decode failed for " << m_device
+                      << " (consecutive=" << consecutive_failures << ")" << std::endl;
+            if (++consecutive_failures > 30) {
+                if (reinitialize()) {
+                    consecutive_failures = 0;
+                } else {
+                    usleep(500000);
+                }
             }
             continue;
         }
-        count_empty = 0;
         consecutive_failures = 0;
         auto frame_eof = nanos_since_boot();
 
@@ -471,16 +481,6 @@ void camera::reading_loop(int fd) {
             std::lock_guard<std::mutex> lk(m_mutex);
             m_frame_sof = frame_sof;
             m_frame_eof = frame_eof;
-            if (nv12_data.size() != m_yuv_data.size()) {
-                m_yuv_data.resize(nv12_data.size());
-            }
-            memcpy(m_yuv_data.data(), nv12_data.data(), nv12_data.size());
-            m_mjpeg_data.assign(static_cast<const uint8_t*>(mjpeg_data),
-                                static_cast<const uint8_t*>(mjpeg_data) + mjpeg_size);
-
-            // Store yuv + mjpeg + sof + eof as one frame, matching the
-            // shipped binary's FrameSlot ring. If the consumer has not read
-            // the oldest slot, drop it and reuse it rather than blocking.
             if (m_slots.empty()) {
                 continue;
             }
@@ -495,7 +495,7 @@ void camera::reading_loop(int fd) {
                 m_consumer_idx = (m_consumer_idx + 1) % m_slots.size();
             }
         }
-        // FPS (requested/actual) accounting, matching the shipped binary.
+        // FPS (requested/actual) accounting.
         m_fps_frame_count++;
         const uint64_t fps_now = nanos_since_boot();
         if (m_fps_last_time == 0) {
@@ -511,11 +511,6 @@ void camera::reading_loop(int fd) {
             m_fps_last_time = fps_now;
         }
 
-        auto tm = nanos_since_boot() - start;
-        if (tm / (1000 * 1000) >= 1000) {
-            start = nanos_since_boot();
-        }
-
         if (m_output_prefix != "") {
             std::vector<uint8_t> mjpeg_data_copy(mjpeg_size);
             memcpy(mjpeg_data_copy.data(), mjpeg_data, mjpeg_size);
@@ -524,7 +519,7 @@ void camera::reading_loop(int fd) {
 
         usleep(100);
     }
-    std::cout << "[READING-LOOP] Exiting for " << m_type << std::endl;
+    std::cout << "[READING-LOOP] Exiting for " << m_device << std::endl;
 }
 
 // Send yuv
@@ -559,7 +554,12 @@ void camera::send_yuv(uint32_t frame_id, VisionIpcServer &vipc_server, PubMaster
     ? (m_type_vision == VISION_STREAM_WIDE_ROAD)
     : (m_type_vision == VISION_STREAM_ROAD);
   if (dashcam != nullptr && dashcam_source && !frame.mjpeg.empty()) {
-    dashcam->write_frame(frame.mjpeg.data(), frame.mjpeg.size(), timestamp_sof, overlay);
+    // Overlay timestamp / filenames need wall-clock time, not boot-relative ns.
+    struct timespec wall_ts = {};
+    clock_gettime(CLOCK_REALTIME, &wall_ts);
+    const uint64_t wall_ns = static_cast<uint64_t>(wall_ts.tv_sec) * 1000000000ULL +
+                             static_cast<uint64_t>(wall_ts.tv_nsec);
+    dashcam->write_frame(frame.mjpeg.data(), frame.mjpeg.size(), wall_ns, overlay);
   }
 
   VisionIpcBufExtra extra = {frame_id, timestamp_sof, timestamp_eof};
@@ -840,14 +840,26 @@ void camera::close_camera() {
         std::cout << "[CAMERA] Stream OFF" << std::endl;
     }
     for (size_t i = 0; i < m_buffers.size(); ++i) {
-        const size_t length = i < m_mmap_plane_lengths.size()
-          ? m_mmap_plane_lengths[i] : m_buffer_sizes[i];
-        munmap(m_buffers[i], length);
+        size_t length = 0;
+        if (i < m_mmap_plane_lengths.size()) {
+            length = m_mmap_plane_lengths[i];
+        } else if (i < m_buffer_sizes.size()) {
+            length = m_buffer_sizes[i];
+        }
+        if (length > 0) {
+            munmap(m_buffers[i], length);
+        }
     }
     m_buffers.clear();
     m_buffer_sizes.clear();
     m_mmap_plane_lengths.clear();
     m_plane_sizes.clear();
+    {
+        std::lock_guard<std::mutex> lk(m_mutex);
+        m_slots.clear();
+        m_producer_idx = 0;
+        m_consumer_idx = 0;
+    }
 
     close(m_fd);
     m_fd = -1;
@@ -862,15 +874,16 @@ bool camera::init_cam() {
 bool camera::run() {
     if (!init_cam()) {
         std::cerr << "[WARN] Failed to initialize camera: " << m_device << std::endl;
+        return false;
+    }
+    if (!stream_on()) {
         std::cerr << "[WARN] Failed to start camera: " << m_device << std::endl;
-        std::cerr << "No camera threads started, aborting" << std::endl;
+        close_camera();
         return false;
     }
     std::cout << "CameraUSB initialized: " << m_device << " (" << m_type << ") "
               << m_width << "x" << m_height << " @" << m_fps << "fps" << std::endl;
 
-    // reading_loop
-    std::cout << "[READING-LOOP] Started for " << m_type << std::endl;
     std::vector<std::thread> threads;
     threads.emplace_back(&camera::reading_loop, this, std::ref(m_fd));
     if (!m_output_prefix.empty()) {
@@ -880,7 +893,8 @@ bool camera::run() {
       t.detach();
     }
 
-    std::cout << "[OK] Camera ready: " << m_type << std::endl;
+    std::cout << "[OK] Camera ready: " << m_type << " (" << m_width << "x"
+              << m_height << "@" << m_fps << "fps)" << std::endl;
     return true;
 }
 
@@ -923,17 +937,18 @@ bool camera::stream_off() {
 }
 
 bool camera::start() {
-  return run();
+  if (m_fd < 0) return false;
+  return stream_on();
 }
 
 void camera::stop() {
-  m_do_exit = true;
+  if (m_fd < 0) return;
   stream_off();
 }
 
 bool camera::init(const char* device, int width, int height, int fps) {
-  // Mirrors CameraUSB::init(device, w, h, fps): full V4L2 setup without
-  // spawning the reader thread, then let start()/run() launch it.
+  // CameraUSB::init(device, w, h, fps): full V4L2 setup without streaming;
+  // stream_on() is issued by start() (or by run() before spawning readers).
   if (!open_device(device)) {
     return false;
   }
@@ -946,10 +961,6 @@ bool camera::init(const char* device, int width, int height, int fps) {
     return false;
   }
   if (!request_buffers() || !map_and_queue_buffers()) {
-    close_camera();
-    return false;
-  }
-  if (!stream_on()) {
     close_camera();
     return false;
   }

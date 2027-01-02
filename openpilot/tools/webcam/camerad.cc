@@ -22,42 +22,45 @@
 #define CAM_FPS 20
 
 bool __dashcam_active = false;
-double __dashcam_max_storage = 16.0;
+double __dashcam_max_storage = 100.0;
 DashcamRecorder* __dashcam_recorder = nullptr;
-int __dashcam_segment_sec = 60;
+int __dashcam_segment_sec = 180;
 uint64_t __last_dashcam_check_ns = 0;
 bool __use_wide_cam = false;
+static bool __wide_cam_available = false;
 
 static bool parse_bool_value(const std::string& value) {
   return value == "1" || value == "true" || value == "True" || value == "TRUE" || value == "yes";
 }
 
-static bool dashcam_enabled() {
+// 行车记录仪摄像头选择：0=关闭，1=广角，2=长焦(road)。
+// 优先级与分发二进制一致：DashcamCamera 参数（UI 写入 0/1/2）> DashcamEnabled 参数
+// > ENABLE_DASHCAM 环境变量 > 旧版 DASHCAM_MODE（环境变量/参数）。
+static int dashcam_camera_mode() {
+  const std::string dashcam_cam = Params().get("DashcamCamera");
+  if (!dashcam_cam.empty()) {
+    const long v = std::strtol(dashcam_cam.c_str(), nullptr, 10);
+    if (v == 1) return 1;
+    if (v == 2) return 2;
+    return 0;
+  }
+  const std::string enabled = Params().get("DashcamEnabled");
+  if (parse_bool_value(enabled)) {
+    return 1;
+  }
   const char* env = std::getenv("ENABLE_DASHCAM");
   if (env != nullptr && env[0] != '\0') {
-    return parse_bool_value(env);
+    return (std::string(env) == "1" || std::string(env) == "true") ? 1 : 0;
   }
-  // DASHCAM_MODE 是随二进制使用的模式参数；非空且非 0 时开启录制。
   const char* mode_env = std::getenv("DASHCAM_MODE");
   if (mode_env != nullptr && mode_env[0] != '\0') {
-    return parse_bool_value(mode_env) || (std::string(mode_env) != "0");
-  }
-  const std::string param = Params().get("DashcamEnabled");
-  if (!param.empty()) {
-    return parse_bool_value(param);
+    return (parse_bool_value(mode_env) || std::string(mode_env) != "0") ? 1 : 0;
   }
   const std::string mode_param = Params().get("DASHCAM_MODE");
   if (!mode_param.empty()) {
-    return parse_bool_value(mode_param) || (mode_param != "0");
+    return (parse_bool_value(mode_param) || mode_param != "0") ? 1 : 0;
   }
-  return false;
-}
-
-static bool dashcam_prefer_wide() {
-  const char* env = std::getenv("DASHCAM_CAMERA");
-  std::string value = (env != nullptr && env[0] != '\0') ? env : Params().get("DashcamCamera");
-  std::transform(value.begin(), value.end(), value.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-  return value == "wide" || value == "wideroad" || value == "wide_road" || value == "1";
+  return 0;
 }
 
 static bool legacy_saving_enabled() {
@@ -230,19 +233,13 @@ void camerad::camera_runner() {
 
   PubMaster pm({"roadCameraState", "wideRoadCameraState", "driverCameraState"});
   SubMaster sm({"carState", "radarState", "controlsState"});
-  RateKeeper rk("roadCameraState", m_fps);
+  RateKeeper rk("camera_runner", m_fps);
 
   uint32_t frame_id = 1;
   uint64_t last_wait_log_ns = 0;
   uint64_t last_fps_log_ns = 0;
+  uint32_t frames_logged = 0;
   bool modeld_connected = false;
-
-  // Drop bookkeeping (matches the shipped binary's "skipping model eval. Dropped N frames").
-  // frame_id 每次循环 +1；若某轮没有连上 subscriber 而跳过发送，累计为 dropped。
-  uint32_t frames_total = 0;
-  uint32_t frames_dropped = 0;
-  uint32_t dropped_run = 0;
-  float frame_drop_perc = 0.0f;
   std::cout << "[CAMERA-RUNNER] Started, controlling " << m_camera_configs.size() << " camera(s)" << std::endl;
 
   uint64_t last_loop_ns = 0;
@@ -256,19 +253,30 @@ void camerad::camera_runner() {
     }
     last_loop_ns = now;
     if (now - __last_dashcam_check_ns >= 1000000000ULL) {
-      const bool desired = dashcam_enabled();
-      if (desired != __dashcam_active && __dashcam_recorder != nullptr) {
+      const int mode = dashcam_camera_mode();
+      const bool desired = mode != 0;
+      const bool desired_wide = (mode == 1) && __wide_cam_available;
+      if (__dashcam_recorder != nullptr &&
+          (desired != __dashcam_active || (desired && desired_wide != __use_wide_cam))) {
         if (desired) {
-          if (__dashcam_recorder->init(m_width, m_height, m_fps, __dashcam_max_storage)) {
-            std::cout << "[DASHCAM] Recording started (hot toggle ON)" << std::endl;
+          __dashcam_recorder->close();
+          if (__dashcam_recorder->init(m_width, m_height, m_fps,
+                                       __dashcam_segment_sec, __dashcam_max_storage)) {
+            __dashcam_active = true;
+            __use_wide_cam = desired_wide;
+            std::cout << "[DASHCAM] Recording started ("
+                      << (desired_wide ? "wide" : "road") << " cam, hot toggle)" << std::endl;
           } else {
-            std::cerr << "[DASHCAM] Init failed (hot toggle ON)" << std::endl;
+            __dashcam_active = false;
+            __use_wide_cam = false;
+            std::cerr << "[DASHCAM] Init failed" << std::endl;
           }
         } else {
           __dashcam_recorder->close();
+          __dashcam_active = false;
+          __use_wide_cam = false;
           std::cout << "[DASHCAM] Recording stopped (hot toggle OFF)" << std::endl;
         }
-        __dashcam_active = desired;
       }
       __last_dashcam_check_ns = now;
     }
@@ -286,7 +294,6 @@ void camerad::camera_runner() {
       }
     }
 
-    frames_total++;
     bool all_connected = !m_camera_configs.empty();
     for (const CameraConfig& cfg : m_camera_configs) {
       camera *cam = cfg.usb_camera.get();
@@ -297,17 +304,11 @@ void camerad::camera_runner() {
       const VisionStreamType stream = cfg.stream_type;
       if (!vipc_server.has_subscribers(stream)) {
         all_connected = false;
-        dropped_run++;
-        frames_dropped++;
         if (now - last_wait_log_ns >= 1000000000ULL) {
           std::cout << "[CAMERA-RUNNER] Waiting for modeld to connect (stream=" << stream << ")" << std::endl;
           last_wait_log_ns = now;
         }
         continue;
-      }
-      if (dropped_run > 0) {
-        std::cout << "skipping model eval. Dropped " << dropped_run << " frames" << std::endl;
-        dropped_run = 0;
       }
       cam->send_yuv(frame_id, vipc_server, pm,
                     __dashcam_active ? __dashcam_recorder : nullptr,
@@ -319,14 +320,24 @@ void camerad::camera_runner() {
     }
 
     frame_id++;
+    frames_logged++;
     if (now - last_fps_log_ns >= 1000000000ULL) {
-      frame_drop_perc = frames_total > 0
-        ? static_cast<float>(frames_dropped) * 100.0f / static_cast<float>(frames_total) : 0.0f;
-      std::cout << "[FPS] frame_id=" << frame_id
-                << " frameDropPerc=" << frame_drop_perc << "%" << std::endl;
+      const double elapsed = last_fps_log_ns != 0
+        ? static_cast<double>(now - last_fps_log_ns) / 1e9 : 1.0;
+      const double actual_fps = elapsed > 0.0 ? static_cast<double>(frames_logged) / elapsed : 0.0;
+      std::cout << "[FPS] " << actual_fps << " frame_id=" << frame_id;
+      for (const CameraConfig& cfg : m_camera_configs) {
+        std::cout << " " << cfg.msg_name;
+      }
+      std::cout << std::endl;
       last_fps_log_ns = now;
+      frames_logged = 0;
     }
     rk.keepTime();
+  }
+  if (__dashcam_recorder != nullptr && __dashcam_active) {
+    __dashcam_recorder->close();
+    __dashcam_active = false;
   }
   std::cout << "[CAMERA-RUNNER] Exiting" << std::endl;
 }
@@ -337,11 +348,12 @@ void camerad::run() {
             << " wide_camera=" << (getenv("WIDE_CAM") ? getenv("WIDE_CAM") : "")
             << std::endl;
   const char* road_cam = getenv("ROAD_CAM");
+  const char* road_cam_path = getenv("ROAD_CAM_PATH");
   const char* wide_cam = getenv("WIDE_CAM");
   const char* wide_path_env = getenv("WIDE_ROAD_CAM_PATH");
   const char* cam_width_env = getenv("CAM_WIDTH");
   const char* cam_height_env = getenv("CAM_HEIGHT");
-  // 二进制同时识别 CAMERA_FRAME_RATE 与 ROAD_CAM_FRAMERATE，优先前者。
+  // 源码扩展：CAMERA_FRAME_RATE 优先，其次兼容二进制的 ROAD_CAM_FRAMERATE。
   const char* fps_env = getenv("CAMERA_FRAME_RATE");
   if (!fps_env || fps_env[0] == '\0') fps_env = getenv("ROAD_CAM_FRAMERATE");
   const char* storage_env = getenv("DASHCAM_MAX_STORAGE_GB");
@@ -349,8 +361,11 @@ void camerad::run() {
   const char* pci_path = getenv("PCI_PATH");
   const char* video_number = getenv("VIDEO_NUMBER");
   const char* debug_env = getenv("CAMERAD_DEBUG");
-  const char* disable_road_env = getenv("DISABLE_ROAD");
-  const char* disable_wide_env = getenv("DISABLE_WIDE_ROAD");
+  // 与二进制一致：设置 DISABLE_ROAD / DISABLE_WIDE_ROAD 即禁用对应相机（不依赖取值）。
+  const bool disable_road = getenv("DISABLE_ROAD") != nullptr;
+  const bool disable_wide = getenv("DISABLE_WIDE_ROAD") != nullptr;
+  const bool debug_enabled = debug_env != nullptr &&
+    (std::strcmp(debug_env, "1") == 0 || std::strcmp(debug_env, "true") == 0);
 
   // Diagnostic only: modeld/calibrationd apply CameraYawTrimDeg as param * 0.01.
   // Keep this log in degrees so it matches the value actually used downstream.
@@ -366,25 +381,25 @@ void camerad::run() {
   if (m_height <= 0) m_height = CAM_HEIGHT;
   if (m_fps <= 0) m_fps = CAM_FPS;
 
-  __dashcam_max_storage = storage_env ? atof(storage_env) : 16.0;
-  __dashcam_segment_sec = segment_env ? atoi(segment_env) : 60;
-  if (__dashcam_max_storage <= 0.0) __dashcam_max_storage = 16.0;
-  if (__dashcam_segment_sec <= 0) __dashcam_segment_sec = 60;
+  __dashcam_max_storage = storage_env ? atof(storage_env) : 100.0;
+  __dashcam_segment_sec = segment_env ? atoi(segment_env) : 180;
+  if (__dashcam_max_storage <= 0.0) __dashcam_max_storage = 100.0;
+  if (__dashcam_segment_sec <= 0) __dashcam_segment_sec = 180;
 
   std::string road_source = (road_cam && road_cam[0] != '\0') ? road_cam
+    : ((road_cam_path && road_cam_path[0] != '\0') ? road_cam_path
     : ((video_number && video_number[0] != '\0') ? video_number
-    : ((pci_path && pci_path[0] != '\0') ? pci_path : "0"));
+    : ((pci_path && pci_path[0] != '\0') ? pci_path : "0")));
   std::string device_path0 = resolve_camera_path(road_source.c_str());
   if (device_path0.empty()) device_path0 = "/dev/video0";
 
   const char* wide_source = (wide_path_env && wide_path_env[0] != '\0') ? wide_path_env : wide_cam;
   std::string device_path1 = resolve_camera_path(wide_source);
-  const bool disable_road = disable_road_env && parse_bool_value(disable_road_env);
-  const bool disable_wide = disable_wide_env && parse_bool_value(disable_wide_env);
   const bool wide_enabled = !disable_wide && wide_source && wide_source[0] != '\0' && !device_path1.empty();
-  __use_wide_cam = wide_enabled && dashcam_prefer_wide();
+  __wide_cam_available = wide_enabled;
+  __use_wide_cam = false;
 
-  if (debug_env && parse_bool_value(debug_env)) {
+  if (debug_enabled) {
     std::cout << "[DEBUG] Camerad debug mode enabled" << std::endl;
     std::cout << "[INFO] Camera path mode: road_source=" << road_source
               << " road_device=" << device_path0
@@ -393,24 +408,16 @@ void camerad::run() {
               << " yaw_trim_deg=" << camera_yaw_trim_deg << std::endl;
   }
 
+  // 记录仪在 camera_runner 中每秒按 DashcamCamera 参数热切换（与二进制一致）。
   DashcamRecorder dashcam;
   __dashcam_recorder = &dashcam;
-  __dashcam_active = dashcam_enabled();
-  const bool dashcam_ready = __dashcam_active &&
-    dashcam.init(m_width, m_height, m_fps, __dashcam_max_storage);
-  if (dashcam_ready) {
-    std::cout << "[DASHCAM] Recording started ("
-              << (__use_wide_cam ? "wide cam" : "road cam") << ", hot toggle ON)" << std::endl;
-  } else if (!__dashcam_active) {
-    std::cout << "[DASHCAM] Recording stopped (hot toggle OFF)" << std::endl;
-  } else {
-    std::cerr << "[DASHCAM] Init failed" << std::endl;
-    __dashcam_active = false;
-  }
+  __dashcam_active = false;
+  __use_wide_cam = false;
+  __last_dashcam_check_ns = 0;
 
 #ifdef USE_ROADCAMERASTATE
   const char* videos_path = getenv("PATH_VIDEOS");
-  std::string output_prefix = (!dashcam_ready && legacy_saving_enabled())
+  std::string output_prefix = (dashcam_camera_mode() == 0 && legacy_saving_enabled())
     ? (videos_path ? videos_path : PATH_VIDEOS) : "";
   if (!disable_road) {
     CameraConfig cfg;
@@ -444,10 +451,17 @@ void camerad::run() {
   }
 #endif
 
+  int cameras_started = 0;
   for (const CameraConfig& cfg : m_camera_configs) {
-      if (cfg.usb_camera != nullptr) {
-        cfg.usb_camera->run();
+      if (cfg.usb_camera != nullptr && cfg.usb_camera->run()) {
+        ++cameras_started;
       }
+  }
+  if (cameras_started == 0) {
+    std::cout << "WARNING: No cameras enabled!" << std::endl;
+    std::cerr << "No camera threads started, aborting" << std::endl;
+    __dashcam_recorder = nullptr;
+    return;
   }
 
   std::thread th_cam(&camerad::camera_runner, this);

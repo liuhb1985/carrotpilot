@@ -35,7 +35,7 @@ public:
   DashcamRecorder();
   ~DashcamRecorder();
 
-  bool init(int width, int height, int fps, double max_storage_gb = 16.0);
+  bool init(int width, int height, int fps, int segment_sec, double max_storage_gb = 100.0);
   void close();
 
   void write_frame(const uint8_t* mjpeg, size_t mjpeg_size,

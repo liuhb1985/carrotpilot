@@ -55,35 +55,26 @@ DashcamRecorder::~DashcamRecorder() {
   close();
 }
 
-bool DashcamRecorder::init(int width_, int height_, int fps_, double max_storage_gb) {
+bool DashcamRecorder::init(int width_, int height_, int fps_, int segment_sec_, double max_storage_gb) {
   if (initialized) return true;
   width = width_;
   height = height_;
   fps = fps_ > 0 ? fps_ : 20;
+  segment_sec = segment_sec_ > 0 ? segment_sec_ : 180;
   first_frame_written = false;
 
-  const char* path_env = std::getenv("PATH_VIDEOS");
-  if (path_env && path_env[0] != '\0') {
-    output_dir = path_env;
-  } else {
-    const char* home = std::getenv("HOME");
-    output_dir = std::string(home && home[0] != '\0' ? home : "/root") + "/视频/dashcam/";
-  }
+  // Binary default output root is $HOME/视频/dashcam/ with /tmp as fallback.
+  const char* home = std::getenv("HOME");
+  output_dir = std::string(home && home[0] != '\0' ? home : "/root") + "/视频/dashcam/";
   if (!ends_with_slash(output_dir)) output_dir += "/";
 
-  const char* segment_env = std::getenv("DASHCAM_SEGMENT_SEC");
-  segment_sec = segment_env ? std::atoi(segment_env) : 60;
-  if (segment_sec <= 0) segment_sec = 60;
-
-  const char* storage_env = std::getenv("DASHCAM_MAX_STORAGE_GB");
-  double storage_gb = storage_env ? std::atof(storage_env) : max_storage_gb;
-  if (storage_gb <= 0.0) storage_gb = 16.0;
+  double storage_gb = max_storage_gb > 0.0 ? max_storage_gb : 100.0;
   max_storage_bytes = static_cast<uint64_t>(storage_gb * 1024.0 * 1024.0 * 1024.0);
 
   try {
     std::filesystem::create_directories(output_dir);
   } catch (const std::exception&) {
-    output_dir = "./videos/";
+    output_dir = "/tmp/dashcam/";
     try {
       std::filesystem::create_directories(output_dir);
     } catch (const std::exception& e) {
@@ -134,18 +125,22 @@ std::string DashcamRecorder::generate_filename(uint64_t timestamp) const {
   auto now = std::chrono::system_clock::now();
   std::time_t tt = std::chrono::system_clock::to_time_t(now);
   std::tm* tm = std::localtime(&tt);
+  char day[32];
+  std::strftime(day, sizeof(day), "%Y-%m-%d", tm);
+  std::filesystem::path dir = std::filesystem::path(output_dir) / day;
+  std::error_code ec;
+  std::filesystem::create_directories(dir, ec);
+
   char name[96];
-  std::snprintf(name, sizeof(name), "dashcam_%02d-%02d-%02d.mp4",
-                tm->tm_hour, tm->tm_min, tm->tm_sec);
-  std::string path = output_dir + name;
-  std::ifstream f(path);
-  if (f.good()) {
+  std::strftime(name, sizeof(name), "dashcam_%H-%M-%S.mp4", tm);
+  std::filesystem::path path = dir / name;
+  if (std::filesystem::exists(path, ec)) {
     std::snprintf(name, sizeof(name), "dashcam_%02d-%02d-%02d_%06llu.mp4",
                   tm->tm_hour, tm->tm_min, tm->tm_sec,
                   static_cast<unsigned long long>(timestamp % 1000000ULL));
-    path = output_dir + name;
+    path = dir / name;
   }
-  return path;
+  return path.string();
 }
 
 bool DashcamRecorder::init_decoder() {
@@ -242,7 +237,13 @@ bool DashcamRecorder::init_encoder() {
     return false;
   }
 
-  if (avformat_write_header(fmt, nullptr) < 0) {
+  // Fragmented MP4 so a recording that is cut off by power loss or a crash is
+  // still playable (matches the shipped binary's muxer flags).
+  AVDictionary* mux_opts = nullptr;
+  av_dict_set(&mux_opts, "movflags", "frag_keyframe+empty_moov+default_base_moof", 0);
+  int wr = avformat_write_header(fmt, &mux_opts);
+  av_dict_free(&mux_opts);
+  if (wr < 0) {
     std::cerr << "[DASHCAM] Failed to write header" << std::endl;
     avio_closep(&fmt->pb);
     avcodec_free_context(&ctx);
@@ -273,6 +274,22 @@ bool DashcamRecorder::open_new_segment(uint64_t timestamp) {
 void DashcamRecorder::close_current_segment(bool final) {
   if (fmt_ctx) {
     AVFormatContext* fmt = reinterpret_cast<AVFormatContext*>(fmt_ctx);
+    AVCodecContext* ctx = reinterpret_cast<AVCodecContext*>(codec_ctx);
+    AVStream* st = reinterpret_cast<AVStream*>(stream);
+    AVPacket* packet = reinterpret_cast<AVPacket*>(pkt);
+    // Drain buffered encoder packets before writing the trailer, otherwise the
+    // last few frames of every segment are lost.
+    if (ctx && st && packet) {
+      if (avcodec_send_frame(ctx, nullptr) == 0) {
+        while (avcodec_receive_packet(ctx, packet) == 0) {
+          av_packet_rescale_ts(packet, ctx->time_base, st->time_base);
+          packet->stream_index = st->index;
+          av_interleaved_write_frame(fmt, packet);
+          av_packet_unref(packet);
+        }
+      }
+    }
+    if (fmt->pb) avio_flush(fmt->pb);
     av_write_trailer(fmt);
     if (fmt->pb) avio_closep(&fmt->pb);
     avformat_free_context(fmt);
@@ -399,9 +416,6 @@ void DashcamRecorder::process_frame(const FrameData& data) {
 }
 
 void DashcamRecorder::cleanup_old_files() {
-  DIR* dir = opendir(output_dir.c_str());
-  if (!dir) return;
-
   struct FileInfo {
     std::string path;
     uint64_t size;
@@ -410,24 +424,29 @@ void DashcamRecorder::cleanup_old_files() {
   std::vector<FileInfo> files;
   uint64_t total = 0;
 
-  while (dirent* entry = readdir(dir)) {
-    std::string name = entry->d_name;
+  // Segments live in per-day subdirectories (matches the shipped binary), so
+  // walk the whole tree instead of only the top-level directory.
+  std::error_code dir_ec;
+  for (std::filesystem::recursive_directory_iterator it(
+           output_dir, std::filesystem::directory_options::skip_permission_denied, dir_ec), end;
+       !dir_ec && it != end; it.increment(dir_ec)) {
+    std::error_code type_ec;
+    if (!it->is_regular_file(type_ec)) continue;
+    const std::string name = it->path().filename().string();
     if (name.rfind("dashcam_", 0) != 0 || name.size() < 9 ||
         name.substr(name.size() - 4) != ".mp4") {
       continue;
     }
-    std::string path = output_dir + name;
+    const std::string path = it->path().string();
     if (path == current_file) continue;
     struct stat st;
     if (stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) continue;
-    FileInfo info{path, static_cast<uint64_t>(st.st_size), st.st_mtime};
-    files.push_back(info);
-    total += info.size;
+    files.push_back(FileInfo{path, static_cast<uint64_t>(st.st_size), st.st_mtime});
+    total += files.back().size;
   }
-  closedir(dir);
 
   std::cout << "[DASHCAM] Storage: " << (total / (1024ULL * 1024ULL)) << " MB / "
-            << (max_storage_bytes / (1024ULL * 1024ULL)) << " MB" << std::endl;
+            << (max_storage_bytes / (1024ULL * 1024ULL * 1024ULL)) << " GB" << std::endl;
   if (total <= max_storage_bytes) return;
 
   std::sort(files.begin(), files.end(), [](const FileInfo& a, const FileInfo& b) {
@@ -576,11 +595,12 @@ void DashcamRecorder::overlay_timestamp(AVFrame* avframe, uint64_t timestamp) {
   int stride = avframe->linesize[0];
   auto now = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
   std::tm* tm = std::localtime(&now);
-  char text[48];
-  std::snprintf(text, sizeof(text), "%02d:%02d:%02d.%03llu",
+  char text[64];
+  std::snprintf(text, sizeof(text), "%04d-%02d-%02d %02d:%02d:%02d.%03llu",
+                tm->tm_year + 1900, tm->tm_mon + 1, tm->tm_mday,
                 tm->tm_hour, tm->tm_min, tm->tm_sec,
                 static_cast<unsigned long long>((timestamp / 1000000ULL) % 1000ULL));
-  draw_rect(y, stride, 4, 4, 8 + std::strlen(text) * 6, 14, 16);
+  draw_rect(y, stride, 4, 4, 8 + static_cast<int>(std::strlen(text)) * 6, 14, 16);
   draw_string(y, stride, 6, 6, text, 235);
 }
 
